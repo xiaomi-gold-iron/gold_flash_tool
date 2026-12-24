@@ -259,6 +259,36 @@ QLineEdit {{
     selection-color: {M3_PALETTE["on_primary"]};
 }}
 
+QComboBox {{
+    background-color: {M3_PALETTE["surface_high"]};
+    color: {M3_PALETTE["text_primary"]};
+    border: 1px solid {M3_PALETTE["outline"]};
+    border-radius: 7px;
+    padding: 4px 10px;
+    font-size: 12px;
+}}
+
+QComboBox::drop-down {{
+    border: none;
+    width: 24px;
+}}
+
+QComboBox:focus {{
+    border-color: {M3_PALETTE["primary"]};
+}}
+
+QComboBox:disabled {{
+    color: {M3_PALETTE["text_tertiary"]};
+}}
+
+QComboBox QAbstractItemView {{
+    background-color: {M3_PALETTE["surface_high"]};
+    color: {M3_PALETTE["text_primary"]};
+    selection-background-color: {M3_PALETTE["surface_highest"]};
+    selection-color: {M3_PALETTE["text_primary"]};
+    border: 1px solid {M3_PALETTE["outline"]};
+}}
+
 QLineEdit:focus {{
     border: 2px solid {M3_PALETTE["primary"]};
     background-color: {M3_PALETTE["surface_highest"]};

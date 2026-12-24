@@ -96,12 +96,31 @@ class DAXFlash(metaclass=LogBase):
             return self.usbwrite(data)
         return False
 
+    def read_header(self, **kwargs):
+        """Return (magic, length) of the next reply, or None if none arrives.
+
+        With the log channel set to USB the DA mixes its log lines (DT_MESSAGE)
+        with the replies, at any point. They must never be taken for a status or
+        for flash data.
+        """
+        while True:
+            hdr = self.usbread(4 + 4 + 4, **kwargs)
+            if not hdr or len(hdr) < 12:
+                return None
+            magic, datatype, length = unpack("<III", hdr)
+            if magic != self.cmd.MAGIC or datatype != self.data_type.DT_MESSAGE:
+                return magic, length
+            message = self.usbread(length) if length else b""
+            if len(message) < length:
+                return None
+            self.debug("DA: " + bytes(message[4:]).decode("utf-8", "replace").strip())
+
     def xread(self):
         try:
-            hdr = self.usbread(4 + 4 + 4)
-            if not hdr or len(hdr) < 12:
+            hdr = self.read_header()
+            if hdr is None:
                 return b""
-            magic, _, length = unpack("<III", hdr)
+            magic, length = hdr
         except Exception as err:
             self.error(f"xread error: {str(err)}")
             return b""
@@ -120,13 +139,10 @@ class DAXFlash(metaclass=LogBase):
         return data
 
     def status(self):
-        hdr = self.usbread(4 + 4 + 4)
-        if not hdr or len(hdr) < 12:
+        hdr = self.read_header()
+        if hdr is None:
             return -1
-        try:
-            magic, _, length = unpack("<III", hdr)
-        except Exception:
-            return -1
+        magic, length = hdr
         if magic != 0xFEEEEEEF:
             self.error(f"Status error: Wrong magic {hex(magic) if isinstance(magic, int) else magic}")
             return -1
@@ -731,11 +747,11 @@ class DAXFlash(metaclass=LogBase):
             if self.cmd_read_data(addr=addr, size=length, storage=storage, parttype=parttype):
                 bytestoread = length
                 while bytestoread > 0:
-                    status = self.usbread(12, maxtimeout=5000)
-                    if len(status) != 12:
+                    hdr = self.read_header(maxtimeout=5000)
+                    if hdr is None:
                         self.error(f"Timeout or short read on header at {hex(bytesread)}")
                         break
-                    magic, _, slength = unpack("<III", status)
+                    magic, slength = hdr
                     if magic != 0xFEEEEEEF:
                         self.error(f"Invalid magic in data packet: {hex(magic)}")
                         break
@@ -768,8 +784,10 @@ class DAXFlash(metaclass=LogBase):
                     else:
                         print("Error: Invalid slength")
                         break
-            status = self.usbread(12, maxtimeout=5000)
-            magic, _, slength = unpack("<III", status)
+            hdr = self.read_header(maxtimeout=5000)
+            if hdr is None:
+                raise IOError(f"No completion header after {hex(bytesread)} bytes")
+            magic, slength = hdr
             if magic == 0xFEEEEEEF:
                 resdata = self.usbread(slength, w_max_packet_size=slength)
                 if slength == 4:
@@ -1031,7 +1049,11 @@ class DAXFlash(metaclass=LogBase):
                 log_channel = 2
             elif self.daconfig.logchannel == "BOTH":
                 log_channel = 3
-            system_os = self.ft_system_ose.OS_LINUX
+            system_os = (
+                self.ft_system_ose.OS_WIN
+                if sys.platform.startswith("win32")
+                else self.ft_system_ose.OS_LINUX
+            )
             ufs_provision = 0x0
             param = pack("<IIIII", da_log_level, log_channel, system_os, ufs_provision, 0x0)
             if self.send_param(param):
