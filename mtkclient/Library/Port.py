@@ -6,10 +6,13 @@ from binascii import hexlify
 from struct import pack
 from mtkclient.Library.gui_utils import LogBase, logsetup
 from mtkclient.Library.Connection.usblib import UsbClass
-from mtkclient.Library.Connection.seriallib import SerialClass
+from mtkclient.Library.Connection.seriallib import SerialClass, WinSerialClass
 
 
 class Port(metaclass=LogBase):
+    CONNECTION_MODES = ("auto", "usbdk", "com")
+    BROM_PIDS = (0x3, 0xF200, 0xD1E9, 0xD1E2, 0xD1EC, 0xD1DD)
+
     class DeviceClass:
         vid = 0
         pid = 0
@@ -25,7 +28,9 @@ class Port(metaclass=LogBase):
         self.mtk = mtk
         self.serialportname = serialportname
         self.usb_cdc = UsbClass(portconfig=portconfig, loglevel=loglevel, devclass=10)
-        self.serial_cdc = SerialClass(portconfig=portconfig, loglevel=loglevel, devclass=10)
+        serial_class = WinSerialClass if sys.platform.startswith('win32') else SerialClass
+        self.serial_cdc = serial_class(portconfig=portconfig, loglevel=loglevel, devclass=10)
+        self.connection_mode = "auto"
         if serialportname is not None and serialportname != "":
             self.cdc = self.serial_cdc
             self.cdc.setportname(serialportname)
@@ -39,6 +44,32 @@ class Port(metaclass=LogBase):
             self.__logger.setLevel(logging.DEBUG)
         else:
             self.__logger.setLevel(logging.INFO)
+
+    def set_connection_mode(self, mode: str):
+        if mode not in self.CONNECTION_MODES:
+            raise ValueError(f"Unknown connection mode: {mode!r}")
+        self.connection_mode = mode
+        self.usb_cdc.usbdk_only = mode == "usbdk"
+        self.cdc = self.serial_cdc if mode == "com" else self.usb_cdc
+
+    def open_problem(self):
+        """Why a phone that Windows can see could not be opened, or None."""
+        if not sys.platform.startswith('win32'):
+            return None
+        if self.connection_mode != "com" and self.usb_cdc.open_blocked:
+            return self.usb_cdc.open_blocked
+        if self.connection_mode != "usbdk":
+            return getattr(self.serial_cdc, "last_open_error", None)
+        return None
+
+    def _connectors(self, prefer_serial):
+        if self.connection_mode == "com":
+            return (self._try_connect_serial,)
+        if self.connection_mode == "usbdk":
+            return (self._try_connect_usb,)
+        if prefer_serial:
+            return (self._try_connect_serial, self._try_connect_usb)
+        return (self._try_connect_usb, self._try_connect_serial)
 
     def usbread(self, *args, **kwargs):
         return self.cdc.usbread(*args, **kwargs)
@@ -97,13 +128,18 @@ class Port(metaclass=LogBase):
 
     def wait_for_device(self, max_attempts=300, interval=2, wait=True, prefer_serial=False, quiet=False):
         for attempt in range(max_attempts):
-            connectors = (self._try_connect_serial, self._try_connect_usb) if prefer_serial else (self._try_connect_usb, self._try_connect_serial)
+            connectors = self._connectors(prefer_serial)
             for connector in connectors:
                 if connector():
                     break
 
             if not self.cdc.connected and getattr(self.usb_cdc, "last_driver_warning", None):
-                self.warning(self.usb_cdc.last_driver_warning)
+                # Opening can fail once while Windows is still setting the device
+                # up, so only report it there when this wait is about to give up.
+                if sys.platform.startswith('win32') and not (wait and attempt == max_attempts - 1):
+                    self.debug(self.usb_cdc.last_driver_warning)
+                else:
+                    self.warning(self.usb_cdc.last_driver_warning)
                 self.usb_cdc.last_driver_warning = None
 
             if self.cdc.connected:
@@ -119,6 +155,8 @@ class Port(metaclass=LogBase):
         return False
 
     def run_serial_handshake(self, retries=5):
+        if isinstance(self.cdc, WinSerialClass):
+            return self.run_vcom_handshake(retries)
         ep_out = self.cdc.write
         ep_in = self.cdc.read
         try:
@@ -169,6 +207,38 @@ class Port(metaclass=LogBase):
                 pass
         if last_err is not None:
             self.warning(f"Serial handshake failed after retries ({last_err})")
+        return False
+
+    def run_vcom_handshake(self, retries=5):
+        """Handshake over the Windows COM port.
+
+        The preloader repeats READY until it sees one 0xA0, which it swallows.
+        It then allows 300 ms for A0 0A 50 05 and answers every byte with its
+        complement. An 0xA0 received in the middle restarts it silently.
+        The BROM has no such wake-up byte.
+        """
+        got = b""
+        for _ in range(retries):
+            if self.cdc.pid not in self.BROM_PIDS and not self.cdc.write(b"\xa0"):
+                return False
+            self.cdc.drain()
+            for idx, byte in enumerate(b"\xa0\x0a\x50\x05"):
+                if not self.cdc.write(bytes([byte])):
+                    return False
+                got = self.cdc.read(1, timeout=100)
+                if got == b"\xa0":
+                    # Commands are echoed unchanged, so the handshake is already done.
+                    self.cdc.drain()
+                    self.info("Device detected :)")
+                    return True
+                if got != bytes([byte ^ 0xFF]) and not (idx == 0 and got == b""):
+                    break
+            else:
+                self.info("Device detected :)")
+                return True
+            if not self.cdc.connected:
+                return False
+        self.warning(f"Serial handshake failed after retries (last answer: {got.hex() or 'none'})")
         return False
 
     def serial_handshake(self, maxtries=None, loop=0):

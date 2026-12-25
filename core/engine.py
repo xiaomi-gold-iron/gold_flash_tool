@@ -19,6 +19,15 @@ BOOTCTRL_MAGIC = 0x42414342
 BOOTCTRL_LEGACY_MAGIC = 0x42435042
 RSC_WRITE_SIZE = 0x100
 
+# How the phone is reached on Windows. Other systems always use "auto".
+CONNECTION_MODES = {
+    "com": "COM port",
+    "usbdk": "UsbDk",
+    "auto": "Auto (UsbDk, then COM)",
+}
+DEFAULT_CONNECTION_MODE = "com" if sys.platform.startswith("win32") else "auto"
+OPEN_PROBLEM_NOTICE_DELAY = 3.0
+
 
 def parse_active_slot_from_misc(data: bytes) -> Optional[str]:
     if not data or len(data) < BOOTCTRL_OFFSET + BOOTCTRL_SIZE:
@@ -155,6 +164,7 @@ class GoldEngine:
         self.da_handler = None
         self.custom_da_path: Optional[str] = None
         self.custom_preloader_path: Optional[str] = None
+        self.connection_mode = DEFAULT_CONNECTION_MODE
         self.log_callback: Optional[Callable[[str, str], None]] = None
         self.progress_callback: Optional[Callable[[int, int, str], None]] = None
         self._active_task_total_bytes = 0
@@ -169,6 +179,16 @@ class GoldEngine:
     def set_custom_preloader(self, path: Optional[str]):
         cleaned = (path or "").strip()
         self.custom_preloader_path = cleaned or None
+
+    def set_connection_mode(self, mode: str):
+        self.connection_mode = mode if mode in CONNECTION_MODES else DEFAULT_CONNECTION_MODE
+
+    def _open_problem_advice(self, problem: str) -> str:
+        if self.connection_mode == "usbdk":
+            return (f"UsbDk cannot open the phone ({problem}). Close other flash tools, "
+                    "or disconnect and switch Connection to COM port.")
+        return (f"Windows sees the phone but it cannot be opened ({problem}). Close other flash tools "
+                "and extra copies of this app, then plug the phone in again.")
 
     def get_effective_da_path(self) -> str:
         if self.custom_da_path:
@@ -225,6 +245,8 @@ class GoldEngine:
         self.log("info", "Target: Xiaomi Redmi Note 13 5G / 13R Pro / Poco X6 Neo (gold / iron • Dimensity 6080)")
         self.log("info", f"DA file: {os.path.basename(da_path)} ({da_source})")
         self.log("info", f"Preloader file: {os.path.basename(pl_path)} ({pl_source})")
+        if sys.platform.startswith("win32"):
+            self.log("info", f"Connection: {CONNECTION_MODES[self.connection_mode]}")
         self.log("info", "Waiting for MediaTek PreLoader / BROM USB port...")
         self.log("info", "HINT: Power off phone completely, then plug USB cable in without pressing buttons (or hold buttons for BROM).")
 
@@ -284,11 +306,14 @@ class GoldEngine:
 
             config.loader = da_path
             config.preloader_filename = pl_path
+            if sys.platform.startswith("win32"):
+                config.logchannel = "USB"
             if pl_path and os.path.exists(pl_path):
                 with open(pl_path, "rb") as f:
                     config.preloader = f.read()
 
             self.mtk = Mtk(config=config, loglevel=logging.INFO)
+            self.mtk.port.set_connection_mode(self.connection_mode)
             self.da_handler = DaHandler(self.mtk, logging.INFO)
 
             root_logger = logging.getLogger()
@@ -307,7 +332,8 @@ class GoldEngine:
 
             connected_device = False
             prefer_serial = False
-
+            problem_since = None
+            problem_reported = False
             while not self._cancel_requested:
                 try:
                     if self.mtk.port.wait_for_device(max_attempts=1, wait=False, prefer_serial=prefer_serial):
@@ -354,6 +380,17 @@ class GoldEngine:
                 except Exception as e:
                     self.log("debug", f"Connect probe retry: {e}")
 
+                # The first attempts often fail while Windows is still setting
+                # the port up, so only mention a problem that persists.
+                problem = self.mtk.port.open_problem()
+                if not problem:
+                    problem_since = None
+                elif problem_since is None:
+                    problem_since = time.monotonic()
+                elif not problem_reported and time.monotonic() - problem_since >= OPEN_PROBLEM_NOTICE_DELAY:
+                    problem_reported = True
+                    self.log("warning", self._open_problem_advice(problem))
+
                 if not self._cancel_requested:
                     time.sleep(0.03)
 
@@ -373,6 +410,10 @@ class GoldEngine:
             else:
                 self.log("success", "MediaTek PreLoader USB VCOM Port Detected!")
                 self.device_info.connection_mode = "PreLoader USB / XFlash DA"
+            link = getattr(self.mtk.port.cdc, "portname", None) if self.mtk.port.cdc.is_serial else \
+                getattr(self.mtk.port.cdc, "active_backend_name", None)
+            if link:
+                self.device_info.connection_mode += f" ({link})"
 
             port_name = getattr(self.mtk.port.cdc, "port", "MediaTek USB VCOM")
             self.device_info.connected = True

@@ -10,7 +10,7 @@ Connects directly over MediaTek Preloader USB without needing fastboot or an aut
 
 | Section | What it does |
 | --- | --- |
-| **Device** | Connect or disconnect a powered-off phone in Preloader mode, monitor USB link status, inspect SoC/hardware/storage details, and reboot straight to **Fastboot** or **System**. Switch the active boot slot or perform a factory reset that erases userdata, metadata, and cache. |
+| **Device** | Connect or disconnect a powered-off phone in Preloader mode, choose how Windows reaches it (COM port, UsbDk, or Auto), monitor USB link status, inspect SoC/hardware/storage details, and reboot straight to **Fastboot** or **System**. Switch the active boot slot or perform a factory reset that erases userdata, metadata, and cache. |
 | **Firmware** | Load a MediaTek scatter `.txt` file from an extracted Xiaomi fastboot ROM, verify partition sizes and available images, and flash to the active slot, the inactive slot (`Invert slot`), or both A/B slots (`Flash both slots`). |
 | **Partitions** | Browse and search the device's GPT partition table. Dump partitions to `.img`/`.bin` files, write custom images back, or erase individual partitions. |
 | **Quick tools** | One-click backup of critical calibration and persist partitions (NVRAM, NVDATA, protect, proinfo, persist, seccfg, etc.), export the GPT layout to JSON, **instant bootloader unlock**, and **lock-state spoofing**. |
@@ -35,8 +35,16 @@ Download the latest build for your platform from [GitHub Releases](https://githu
 ### Windows USB drivers
 
 1. Install the **MediaTek USB VCOM / Preloader drivers** so Windows recognizes the phone when plugged in powered off. ([MediaTek USB VCOM driver guide](https://teamandroid.com/download-mediatek-usb-vcom-drivers/))
-2. Install **UsbDk** (from the GitHub Releases page linked on the site) so the tool can claim raw USB access. ([UsbDk downloads](https://usbdk.com/))
-3. Launch `GoldFlashTool.exe`. If the Console reports that raw USB access was blocked, right-click and run it as Administrator with UsbDk installed.
+2. Launch `GoldFlashTool.exe`. The **Connection** setting on the **Device** page starts on **COM port**, which needs no other driver.
+3. Only if you want to use the **UsbDk** or **Auto** setting, also install **UsbDk** (from the GitHub Releases page linked on the site) so the tool can claim raw USB access. ([UsbDk downloads](https://usbdk.com/))
+
+| Connection | How it reaches the phone |
+| --- | --- |
+| **COM port** (default) | Uses only the MediaTek VCOM port. |
+| **UsbDk** | Uses only raw USB access through UsbDk. |
+| **Auto (UsbDk, then COM)** | Tries UsbDk first, then the COM port. This can be too slow for a phone that still boots normally, because it leaves Preloader mode after about 1.5 seconds. |
+
+The setting is Windows-only and is remembered between starts. If the Console reports that raw USB access was blocked, switch to **COM port**, or right-click the app and run it as Administrator with UsbDk installed.
 
 ### Linux USB access
 
@@ -96,11 +104,11 @@ python3.12 -m venv .venv
 ## Connecting a phone
 
 1. Disconnect the USB cable and power the phone off completely.
-2. On the **Device** page, click **Connect phone**.
+2. On the **Device** page, click **Connect phone**. On Windows, choose the **Connection** setting first; it is locked while the tool is waiting or connected.
 3. Plug the USB cable in without pressing any volume or power buttons, and wait until the header badge switches to **Connected**.
 4. Switch to **Partitions** to inspect/dump the GPT layout, or **Firmware** to load a scatter file.
 
-If the port shows up briefly and drops or fails the handshake, check the **Console** tab for the exact error. Most connection issues come down to missing drivers/udev permissions, a charge-only cable, or using a hub instead of a direct USB port.
+If the port shows up briefly and drops or fails the handshake, check the **Console** tab for the exact error. Most connection issues come down to missing drivers/udev permissions, a charge-only cable, or using a hub instead of a direct USB port. On Windows, also close other flashing tools and extra copies of this app, since only one program can use the COM port at a time.
 
 ## Credits
 
