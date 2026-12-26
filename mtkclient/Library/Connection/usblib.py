@@ -127,6 +127,9 @@ class UsbClass(DeviceClass):
         self._libusb0_checked = False
         self._driver_warned = False
         self.last_driver_warning = None
+        self.active_backend_name = None
+        self.usbdk_only = False
+        self.open_blocked = None
         self._last_open_error = None
         self.configuration = None
         self.queue = Queue()
@@ -523,6 +526,7 @@ class UsbClass(DeviceClass):
         self._driver_warned = False
         if sys.platform.startswith('win32'):
             backend_name = "UsbDk" if backend is self._usbdk_backend else ("libusb0" if backend is self._libusb0_backend else "WinUSB")
+            self.active_backend_name = backend_name
             self.info(f"USB link opened via {backend_name} ({self.vid:04x}:{self.pid:04x})")
         return "ok"
 
@@ -540,15 +544,17 @@ class UsbClass(DeviceClass):
             usbdk = self._get_usbdk_backend()
             if usbdk is not None:
                 backends.append(usbdk)
-            if self.backend is not None and self.backend not in backends:
-                backends.append(self.backend)
-            libusb0 = self._get_libusb0_backend()
-            if libusb0 is not None and libusb0 not in backends:
-                backends.append(libusb0)
+            if not self.usbdk_only:
+                if self.backend is not None and self.backend not in backends:
+                    backends.append(self.backend)
+                libusb0 = self._get_libusb0_backend()
+                if libusb0 is not None and libusb0 not in backends:
+                    backends.append(libusb0)
         elif self.backend is not None:
             backends.append(self.backend)
 
         seen_blocked = False
+        self.open_blocked = None
         last_vid_pid = None
         for backend in backends:
             try:
@@ -563,6 +569,8 @@ class UsbClass(DeviceClass):
                     last_vid_pid = (self.vid, self.pid)
 
         self.last_driver_warning = None
+        if seen_blocked:
+            self.open_blocked = str(self._last_open_error or "access was refused")
         if seen_blocked and not self._driver_warned:
             self._driver_warned = True
             vp = f" ({last_vid_pid[0]:04x}:{last_vid_pid[1]:04x})" if last_vid_pid else ""

@@ -8,12 +8,12 @@ from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QListWidget, QStackedWidget, QFileDialog, QMessageBox, QProgressBar, QFrame, QLineEdit,
     QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView, QCheckBox,
-    QDialog, QApplication, QScrollArea, QStyle, QSizePolicy
+    QDialog, QApplication, QScrollArea, QStyle, QSizePolicy, QComboBox
 )
-from PySide6.QtCore import Qt, QThread, Signal, Slot, QSignalBlocker
+from PySide6.QtCore import Qt, QThread, Signal, Slot, QSignalBlocker, QSettings
 from PySide6.QtGui import QIcon, QColor, QKeySequence, QShortcut, QPixmap
 
-from core.engine import GoldEngine
+from core.engine import GoldEngine, CONNECTION_MODES
 from core.device_info import PartitionInfo, DeviceInfo, format_size
 from core.paths import get_asset_path
 from core.version import APP_VERSION
@@ -160,6 +160,7 @@ class MainWindow(QMainWindow):
             self.setWindowIcon(QIcon(self.brand_icon))
 
         self.engine = GoldEngine()
+        self.settings = QSettings("AyusChatterjee", "gold_flash_tool")
         self.worker: Optional[WorkerThread] = None
         self.update_thread: Optional[UpdateCheckThread] = None
         self.update_download_dialog: Optional[UpdateDownloadDialog] = None
@@ -356,6 +357,44 @@ class MainWindow(QMainWindow):
         col.addLayout(row)
         return col, edit, btn_clear, btn_select
 
+    def _build_connection_picker(self):
+        col = QVBoxLayout()
+        col.setSpacing(4)
+        col.setContentsMargins(0, 0, 0, 0)
+
+        lbl = QLabel("Connection")
+        lbl.setStyleSheet(
+            f"color: {M3_PALETTE['text_secondary']}; font-size: 11px; font-weight: 600; border: none; background: transparent;"
+        )
+        col.addWidget(lbl)
+
+        self.combo_connection = QComboBox()
+        self.combo_connection.setAccessibleName("Connection")
+        self.combo_connection.setFixedSize(200, 32)
+        arrow = get_asset_path("icon_chevron.png").replace("\\", "/")
+        self.combo_connection.setStyleSheet(
+            f'QComboBox::down-arrow {{ image: url("{arrow}"); width: 12px; height: 12px; }}'
+        )
+        self.combo_connection.setToolTip(
+            "COM port: uses the MediaTek VCOM driver.\n"
+            "UsbDk: raw USB access, needs UsbDk installed.\n"
+            "Auto: tries UsbDk first, which can be too slow for a phone that boots normally."
+        )
+        for mode, label in CONNECTION_MODES.items():
+            self.combo_connection.addItem(label, mode)
+
+        self.engine.set_connection_mode(str(self.settings.value("connection_mode", "")))
+        self.combo_connection.setCurrentIndex(self.combo_connection.findData(self.engine.connection_mode))
+        self.combo_connection.currentIndexChanged.connect(self._on_connection_mode_changed)
+        col.addWidget(self.combo_connection)
+        return col
+
+    def _on_connection_mode_changed(self, _index: int):
+        mode = self.combo_connection.currentData()
+        self.engine.set_connection_mode(mode)
+        self.settings.setValue("connection_mode", mode)
+        self._on_log("info", f"Connection set to {CONNECTION_MODES[mode]}.")
+
     def _make_device_action_card(
         self,
         icon_pixmap: QPixmap,
@@ -486,6 +525,10 @@ class MainWindow(QMainWindow):
             "Reset to built-in DA",
         )
         pickers.addLayout(da_col, stretch=1)
+
+        self.combo_connection = None
+        if sys.platform.startswith("win32"):
+            pickers.addLayout(self._build_connection_picker())
 
         connection.add_layout(pickers)
         layout.addWidget(connection)
@@ -912,6 +955,7 @@ class MainWindow(QMainWindow):
             getattr(self, "btn_clear_preloader", None),
             getattr(self, "btn_select_da", None),
             getattr(self, "btn_clear_da", None),
+            getattr(self, "combo_connection", None),
         ):
             if widget is not None:
                 widget.setEnabled(enabled)

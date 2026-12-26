@@ -1,6 +1,7 @@
 import time
 import sys
 import logging
+import threading
 from queue import Queue
 
 import serial
@@ -286,3 +287,158 @@ class SerialClass(DeviceClass):
         self.device.flush()
         res = self.usbread(resplen)
         return res
+
+
+class WinSerialClass(SerialClass):
+    """MediaTek VCOM port on Windows.
+
+    pyserial re-applies the whole port configuration whenever timeout, baudrate,
+    RTS or DTR is assigned. While the DA is starting that request fails with
+    ERROR_GEN_FAILURE (31), so the port is configured once, when it is opened,
+    and never touched again. Waiting is done by looping over short reads.
+    """
+
+    READ_SLICE = 0.05       # seconds a single read may block
+    WRITE_TIMEOUT = 10
+    DEFAULT_WAIT = 100.0    # same patience as the raw USB transport
+    CHUNK = 0x8000
+
+    def __init__(self, loglevel=logging.INFO, portconfig=None, devclass=-1):
+        super().__init__(loglevel, portconfig, devclass)
+        self._io_lock = threading.Lock()
+        self.last_open_error = None
+
+    def connect(self, ep_in=-1, ep_out=-1):
+        self.close()
+        ports = self.detectdevices()
+        if self.portname != "DETECT":
+            ports = [port for port in ports if port == self.portname]
+        if not ports:
+            self.last_open_error = None
+            return False
+        port = ports[0]
+        try:
+            device = serial.Serial(port=port, baudrate=921600, timeout=self.READ_SLICE,
+                                   write_timeout=self.WRITE_TIMEOUT)
+        except (OSError, ValueError) as err:
+            self.last_open_error = f"{port}: {err}"
+            return False
+        self.last_open_error = None
+        try:
+            device.set_buffer_size(rx_size=0x100000, tx_size=0x20000)
+        except Exception as err:
+            self.debug(f"Could not enlarge the serial buffers: {err}")
+        self.device = device
+        self.portname = self.port = port
+        self.vid, self.pid = self._port_ids.get(port, (None, None))
+        self.connected = True
+        return True
+
+    def close(self, reset=False):
+        # May be called from the UI thread while a transfer is running, so stop
+        # that transfer first and only then release the handle.
+        device, self.device = self.device, None
+        self.connected = False
+        if device is None:
+            return
+        for cancel in (device.cancel_read, device.cancel_write):
+            try:
+                cancel()
+            except Exception:
+                pass
+        locked = self._io_lock.acquire(timeout=2)
+        try:
+            device.close()
+        except Exception as err:
+            self.debug(f"Closing {self.port} failed: {err}")
+        finally:
+            if locked:
+                self._io_lock.release()
+
+    def set_line_coding(self, baudrate=None, parity=0, databits=8, stopbits=1):
+        pass
+
+    def setcontrollinestate(self, rts=None, dtr=None, is_ftdi=False):
+        pass
+
+    def flush(self):
+        pass
+
+    def get_read_packetsize(self):
+        return self.CHUNK
+
+    def get_write_packetsize(self):
+        return self.CHUNK
+
+    def _failed(self, action, err):
+        if self.device is not None:
+            self.error(f"COM port {action} failed: {err}")
+        self.connected = False
+
+    def write(self, command, pktsize=None):
+        # Never resend after an error: part of the data may already be with the
+        # phone, and a repeat would shift everything that follows.
+        data = command.encode("utf-8") if isinstance(command, str) else bytes(command)
+        for pos in range(0, len(data), self.CHUNK):
+            chunk = data[pos:pos + self.CHUNK]
+            with self._io_lock:
+                device = self.device
+                if device is None:
+                    return False
+                try:
+                    written = device.write(chunk)
+                except Exception as err:
+                    self._failed("write", err)
+                    return False
+            if written != len(chunk):
+                self._failed("write", f"only {written} of {len(chunk)} bytes were sent")
+                return False
+        return True
+
+    def usbwrite(self, data, pktsize=None):
+        return self.write(data)
+
+    def _read_slice(self, length):
+        """One read of at most READ_SLICE seconds; None when the port is gone."""
+        with self._io_lock:
+            if self.device is None:
+                return None
+            try:
+                return self.device.read(length)
+            except Exception as err:
+                self._failed("read", err)
+                return None
+
+    def _receive(self, length, wait):
+        res = bytearray()
+        deadline = time.monotonic() + wait
+        while len(res) < length:
+            data = self._read_slice(length - len(res))
+            if data is None:
+                break
+            if data:
+                res.extend(data)
+                deadline = time.monotonic() + wait
+            elif time.monotonic() >= deadline:
+                break
+        return bytes(res)
+
+    def read(self, length=None, timeout=-1):
+        """Return up to length bytes; timeout is in milliseconds."""
+        if length is None:
+            length = self.maxsize
+        return self._receive(length, (self.timeout if timeout == -1 else timeout) / 1000)
+
+    def usbread(self, resplen=None, maxtimeout=None, timeout=0, w_max_packet_size=None):
+        """Return exactly resplen bytes, or b"" when they do not arrive."""
+        if resplen is None:
+            return self.read()
+        wait = self.DEFAULT_WAIT if maxtimeout is None else max(1.0, maxtimeout / 1000)
+        res = self._receive(resplen, wait)
+        return res if len(res) == resplen else b""
+
+    def drain(self, limit=0.3):
+        """Drop incoming bytes until the phone has been quiet for one read slice."""
+        deadline = time.monotonic() + limit
+        while self._read_slice(0x1000) and time.monotonic() < deadline:
+            pass
