@@ -1989,6 +1989,12 @@ class MainWindow(QMainWindow):
         if msg:
             self.status_label.setText(msg)
 
+    def _reload_partition_table(self):
+        self.part_table.load_partitions(self.engine.device_info.partitions)
+        if self.scatter_info:
+            scatter_map = {sp.name.lower(): sp.file_path for sp in self.scatter_info.downloadable_partitions}
+            self.part_table.apply_scatter_mapping(scatter_map)
+
     @Slot(bool, str, object)
     def _on_worker_finished(self, success: bool, task_type: str, data: object):
         self._update_connection_ui(self.engine.is_connected, worker_busy=False)
@@ -2023,6 +2029,8 @@ class MainWindow(QMainWindow):
                 )
 
         elif task_type == "flash_firmware":
+            if self.engine.is_connected:
+                self._reload_partition_table()
             if success:
                 self.status_label.setText("Firmware Flashed Successfully!")
                 QMessageBox.information(self, "Flash Complete", f"Successfully flashed all {data} partitions from scatter!")
@@ -2068,10 +2076,7 @@ class MainWindow(QMainWindow):
 
         elif task_type == "change_slot":
             if success and data:
-                self.part_table.load_partitions(self.engine.device_info.partitions)
-                if self.scatter_info:
-                    scatter_map = {sp.name.lower(): sp.file_path for sp in self.scatter_info.downloadable_partitions}
-                    self.part_table.apply_scatter_mapping(scatter_map)
+                self._reload_partition_table()
                 self.status_label.setText(f"Active boot slot changed to _{data}!")
                 QMessageBox.information(
                     self,
@@ -2087,8 +2092,9 @@ class MainWindow(QMainWindow):
                 )
 
         elif task_type == "write_partition":
+            if self.engine.is_connected:
+                self._reload_partition_table()
             if success:
-                self.part_table.load_partitions(self.engine.device_info.partitions)
                 self.status_label.setText(f"Successfully flashed [{data}]!")
                 QMessageBox.information(self, "Flash Success", f"Partition(s) [{data}] flashed successfully!")
             else:
@@ -2096,6 +2102,8 @@ class MainWindow(QMainWindow):
                 QMessageBox.critical(self, "Partition flash did not complete", f"Could not finish flashing {data}. Check the Console tab for details.")
 
         elif task_type == "erase_partition":
+            if self.engine.is_connected:
+                self._reload_partition_table()
             if success:
                 self.status_label.setText(f"Successfully erased [{data}]!")
                 QMessageBox.information(self, "Erase Success", f"Partition(s) [{data}] erased successfully!")

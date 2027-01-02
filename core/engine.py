@@ -1414,6 +1414,9 @@ class GoldEngine:
             )
             if res:
                 self.log("success", f"Successfully flashed [{target_part.name}]!")
+                if target_low == "super":
+                    self.log("info", "Refreshing dynamic partition table from updated super image...")
+                    self.refresh_partitions()
                 return True
             self.log("error", f"Failed to flash [{target_part.name}]")
             return False
@@ -1489,6 +1492,9 @@ class GoldEngine:
             )
             if res:
                 self.log("success", f"Partition [{target_part.name}] erased successfully!")
+                if target_low == "super":
+                    self.log("info", "Refreshing partition table after super erase...")
+                    self.refresh_partitions()
                 return True
             self.log("error", f"Failed to erase [{target_part.name}]")
             return False
