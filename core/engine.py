@@ -1,14 +1,33 @@
+import logging
 import os
 import sys
 import time
-import logging
+import traceback
 import zlib
 from struct import pack, unpack
-from typing import List, Optional, Callable, Dict, Any
+from typing import Callable, Dict, List, Optional, Tuple
 
-from core.device_info import PartitionInfo, DeviceInfo, StorageInfo
-from core.gold_resolver import resolve_gold_da, resolve_gold_preloader, resolve_gold_kaeru, resolve_gold_lk
+from core.device_info import DeviceInfo, PartitionInfo, StorageInfo
+from core.gold_resolver import (
+    resolve_gold_da,
+    resolve_gold_kaeru,
+    resolve_gold_lk,
+    resolve_gold_preloader,
+)
 from core.logo_signer import prepare_logo_image
+from core.lp_metadata import (
+    LP_METADATA_GEOMETRY_SIZE,
+    LP_PARTITION_RESERVED_BYTES,
+    LP_TARGET_TYPE_LINEAR,
+    LP_TARGET_TYPE_ZERO,
+    LpMetadata,
+    iter_sparse_writes,
+    parse_geometry,
+    parse_metadata_blob,
+    parse_sparse_header,
+    resize_logical_partition,
+    serialize_metadata,
+)
 
 SUPPORTED_HW_CODE = 0x989
 SUPPORTED_HW_SUB_CODE = 0x8A00
@@ -18,6 +37,8 @@ BOOTCTRL_SIZE = 0x20
 BOOTCTRL_MAGIC = 0x42414342
 BOOTCTRL_LEGACY_MAGIC = 0x42435042
 RSC_WRITE_SIZE = 0x100
+
+DA_HIGHSPEED_PID = 0x2001
 
 # How the phone is reached on Windows. Other systems always use "auto".
 CONNECTION_MODES = {
@@ -33,7 +54,7 @@ def parse_active_slot_from_misc(data: bytes) -> Optional[str]:
     if not data or len(data) < BOOTCTRL_OFFSET + BOOTCTRL_SIZE:
         return None
 
-    ctrl = data[BOOTCTRL_OFFSET:BOOTCTRL_OFFSET + BOOTCTRL_SIZE]
+    ctrl = data[BOOTCTRL_OFFSET : BOOTCTRL_OFFSET + BOOTCTRL_SIZE]
     magic = unpack("<I", ctrl[4:8])[0]
     if magic == BOOTCTRL_MAGIC:
         stored_crc = unpack("<I", ctrl[0x1C:0x20])[0]
@@ -67,7 +88,7 @@ def build_switched_bootctrl_chunk(orig_misc_4k: bytes, target_slot: str) -> byte
             f"misc buffer too small: need at least {BOOTCTRL_OFFSET + RSC_WRITE_SIZE} bytes"
         )
 
-    chunk = bytearray(orig_misc_4k[BOOTCTRL_OFFSET:BOOTCTRL_OFFSET + RSC_WRITE_SIZE])
+    chunk = bytearray(orig_misc_4k[BOOTCTRL_OFFSET : BOOTCTRL_OFFSET + RSC_WRITE_SIZE])
     orig_ctrl = chunk[0:BOOTCTRL_SIZE]
     orig_magic = unpack("<I", orig_ctrl[4:8])[0]
     orig_crc = unpack("<I", orig_ctrl[0x1C:0x20])[0]
@@ -105,8 +126,56 @@ def build_switched_bootctrl_chunk(orig_misc_4k: bytes, target_slot: str) -> byte
     chunk[0:BOOTCTRL_SIZE] = ctrl
     return bytes(chunk)
 
+
+class _ProgressProxy:
+    def __init__(self, engine: "GoldEngine"):
+        self.engine = engine
+        self._last_emit = 0.0
+
+    def emit(self, pos: int, total: Optional[int] = None):
+        if total is None or total <= 0:
+            total = self.engine._active_task_total_bytes
+        now = time.monotonic()
+        if pos > 0 and (total <= 0 or pos < total) and (now - self._last_emit) < 0.08:
+            return
+        self._last_emit = now
+
+        if total > 0:
+            pct = min(100, max(0, int((pos / total) * 100)))
+            curr_mb = pos / (1024 * 1024)
+            tot_mb = total / (1024 * 1024)
+            if tot_mb >= 1.0:
+                prog_str = f"{pct}% ({curr_mb:.1f} MB / {tot_mb:.1f} MB)"
+            else:
+                prog_str = f"{pct}% ({pos // 1024} KB / {total // 1024} KB)"
+        else:
+            prog_str = f"{pos // 1024} KB"
+
+        part_name = self.engine._current_partition_name
+        part_idx = self.engine._current_partition_index
+        part_tot = self.engine._total_partitions
+
+        if part_name:
+            if part_tot > 1:
+                status_msg = f"Flashing [{part_name}] ({part_idx}/{part_tot}) • {prog_str}"
+            else:
+                status_msg = f"Transferring [{part_name}] • {prog_str}"
+        else:
+            status_msg = f"Transferring • {prog_str}"
+
+        if self.engine.progress_callback:
+            self.engine.progress_callback(pos, total if total > 0 else 100, status_msg)
+
+
 class MtkLogHandler(logging.Handler):
-    def __init__(self, engine):
+    _INFO_KEYWORDS = (
+        "status", "error", "write", "flash", "protect", "seccfg",
+        "denied", "lock", "fail", "success", "jumping", "received",
+        "stage", "vcom", "usbdk", "winusb", "libusb0", "usb link",
+        "serial port", "appleusbcdc", "handshake", "device detected",
+    )
+
+    def __init__(self, engine: "GoldEngine"):
         super().__init__()
         self.engine = engine
         self._last_msg = ""
@@ -125,21 +194,19 @@ class MtkLogHandler(logging.Handler):
             self._last_time = now
 
             lvl = record.levelname.lower()
-            if lvl in ["critical", "error"]:
+            msg_low = msg.lower()
+            if lvl in ("critical", "error"):
                 self.engine.log("error", f"[DA] {msg}")
             elif lvl == "warning":
                 self.engine.log("warning", f"[DA] {msg}")
-            elif lvl == "info" and "waiting for preloader" not in msg.lower() and any(
-                k in msg.lower() for k in [
-                    "status", "error", "write", "flash", "protect", "seccfg",
-                    "denied", "lock", "fail", "success", "jumping", "received",
-                    "stage", "vcom", "usbdk", "winusb", "libusb0", "usb link", "serial port", "appleusbcdc", "handshake", "device detected",
-                ]
+            elif (
+                lvl == "info"
+                and "waiting for preloader" not in msg_low
+                and any(k in msg_low for k in self._INFO_KEYWORDS)
             ):
                 self.engine.log("info", f"[DA] {msg}")
 
             if not self.engine.is_connected and self.engine.progress_callback:
-                msg_low = msg.lower()
                 if "uploading xflash stage 1" in msg_low or "uploading stage 1" in msg_low:
                     self.engine.progress_callback(55, 100, "Uploading Stage 1 Download-Agent (0x200000)...")
                 elif "successfully uploaded stage 1" in msg_low:
@@ -153,8 +220,8 @@ class MtkLogHandler(logging.Handler):
         except Exception:
             pass
 
-class GoldEngine:
 
+class GoldEngine:
     def __init__(self):
         self.device_info = DeviceInfo()
         self.is_connected = False
@@ -185,20 +252,20 @@ class GoldEngine:
 
     def _open_problem_advice(self, problem: str) -> str:
         if self.connection_mode == "usbdk":
-            return (f"UsbDk cannot open the phone ({problem}). Close other flash tools, "
-                    "or disconnect and switch Connection to COM port.")
-        return (f"Windows sees the phone but it cannot be opened ({problem}). Close other flash tools "
-                "and extra copies of this app, then plug the phone in again.")
+            return (
+                f"UsbDk cannot open the phone ({problem}). Close other flash tools, "
+                "or disconnect and switch Connection to COM port."
+            )
+        return (
+            f"Windows sees the phone but it cannot be opened ({problem}). Close other flash tools "
+            "and extra copies of this app, then plug the phone in again."
+        )
 
     def get_effective_da_path(self) -> str:
-        if self.custom_da_path:
-            return self.custom_da_path
-        return resolve_gold_da()
+        return self.custom_da_path or resolve_gold_da()
 
     def get_effective_preloader_path(self) -> str:
-        if self.custom_preloader_path:
-            return self.custom_preloader_path
-        return resolve_gold_preloader()
+        return self.custom_preloader_path or resolve_gold_preloader()
 
     def log(self, level: str, message: str):
         if self.log_callback:
@@ -206,27 +273,146 @@ class GoldEngine:
         else:
             print(f"[{level.upper()}] {message}")
 
-    def cancel(self):
-        self._cancel_requested = True
-        self.log("warning", "Operation cancellation requested...")
+    def _attach_log_handlers(self):
+        self._detach_log_handlers()
+        handler = MtkLogHandler(self)
+        mtk_logger = logging.getLogger("mtkclient")
+        mtk_logger.propagate = False
+        mtk_logger.addHandler(handler)
+        logging.getLogger().addHandler(handler)
+
+    def _detach_log_handlers(self):
+        for logger in (logging.getLogger("mtkclient"), logging.getLogger()):
+            for h in list(logger.handlers):
+                if isinstance(h, MtkLogHandler):
+                    logger.removeHandler(h)
+
+    def _close_port(self):
         try:
-            if self.mtk and hasattr(self.mtk, "port") and self.mtk.port:
-                if hasattr(self.mtk.port, "cdc") and self.mtk.port.cdc:
+            port = getattr(self.mtk, "port", None)
+            if not port:
+                return
+            cdc = getattr(port, "cdc", None)
+            if cdc is not None:
+                try:
+                    cdc.close()
+                except Exception:
+                    pass
+            ser = getattr(port, "serial", None)
+            if ser is not None:
+                for op in (ser.reset_input_buffer, ser.reset_output_buffer, ser.close):
                     try:
-                        self.mtk.port.cdc.close()
-                    except Exception:
-                        pass
-                if hasattr(self.mtk.port, "serial") and self.mtk.port.serial:
-                    try:
-                        self.mtk.port.serial.reset_input_buffer()
-                        self.mtk.port.serial.reset_output_buffer()
-                        self.mtk.port.serial.close()
+                        op()
                     except Exception:
                         pass
         except Exception:
             pass
 
-    def connect(self) -> bool:
+    def is_link_present(self) -> bool:
+        """Non-intrusive OS/USB presence check for the active device link."""
+        if not self.is_connected or not self.mtk or not getattr(self.mtk, "port", None):
+            return False
+        return bool(self.mtk.port.is_link_present())
+
+    def handle_connection_lost(self):
+        """Cleanly tear down a dropped USB link without marking user cancellation."""
+        self._close_port()
+        self.is_connected = False
+        self.device_info.connected = False
+        self.log("warning", "Lost connection to device !")
+
+    def cancel(self):
+        self._cancel_requested = True
+        self.log("warning", "Operation cancellation requested...")
+        self._close_port()
+
+    def _drain_open_port(self):
+        try:
+            cdc = getattr(self.mtk.port, "cdc", None)
+            if cdc is None:
+                return
+            drain = getattr(cdc, "drain", None)
+            if callable(drain):
+                drain(limit=0.15)
+            elif hasattr(cdc, "usbread"):
+                try:
+                    cdc.usbread(0x400, maxtimeout=30)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _attach_active_da(self, da_path: str) -> bool:
+        """Attempt to attach directly to an already-running Stage 2 XFlash DA."""
+        try:
+            self._drain_open_port()
+            self.mtk.config.init_hwcode(SUPPORTED_HW_CODE)
+            self.mtk.config.hw_sub_code = SUPPORTED_HW_SUB_CODE
+            self.mtk.config.hwver = 0xCA00
+            self.mtk.config.swver = 0x0
+            self.mtk.daloader.daconfig.loader = da_path
+            self.mtk.daloader.daconfig.reconnect = False
+            self.mtk.daloader.daconfig.setup()
+            self.mtk.daloader.patch = False
+            self.mtk.daloader.set_da()
+
+            daxflash = getattr(self.mtk.daloader.da, "daxflash", self.mtk.daloader.da)
+            if not daxflash or not hasattr(daxflash, "probe_active_da"):
+                return False
+
+            if not daxflash.probe_active_da(timeout_ms=600):
+                return False
+
+            self.log("info", "Active Download-Agent (DA2) detected — resuming session...")
+            if not daxflash.reinit(display=False):
+                return False
+            try:
+                daxflash.set_checksum_level(0x0)
+            except Exception:
+                pass
+            try:
+                if daxflash.get_sla_status():
+                    daxflash.handle_sla(daxflash.daconfig.da2 or b"")
+            except Exception:
+                pass
+
+            self.mtk.reinited = True
+            return True
+        except Exception as e:
+            self.log("debug", f"Active DA probe did not match: {e}")
+            return False
+
+    def _populate_storage_info(self):
+        storage_info = StorageInfo()
+        try:
+            daxflash = getattr(self.mtk.daloader.da, "daxflash", self.mtk.daloader.da)
+            ufs_obj = getattr(daxflash, "ufs", getattr(self.mtk.daloader.daconfig.storage, "ufs", None))
+            if ufs_obj and getattr(ufs_obj, "type", 0) != 0:
+                storage_info.storage_type = "UFS 2.2"
+                storage_info.block_size = getattr(ufs_obj, "block_size", 4096)
+                if getattr(ufs_obj, "cid", None):
+                    cid_bytes = ufs_obj.cid
+                    storage_info.vendor_id = hex(cid_bytes[0])
+                    try:
+                        storage_info.ufs_id = (
+                            cid_bytes[2:].decode("ascii", errors="ignore").strip().replace("\x00", "")
+                        )
+                    except Exception:
+                        storage_info.ufs_id = cid_bytes.hex()
+                    storage_info.vendor_name = f"{storage_info.vendor_id} ({storage_info.ufs_id or 'Micron / UFS'})"
+                if getattr(ufs_obj, "lu0_size", 0) > 0:
+                    cap_gb = ufs_obj.lu0_size / (1024 ** 3)
+                    storage_info.userarea_size = f"{cap_gb:.2f} GB"
+            self.device_info.storage = storage_info
+            self.log(
+                "success",
+                f"Storage detected: {storage_info.storage_type} "
+                f"(Capacity: {storage_info.userarea_size}, Blocksize: {hex(storage_info.block_size)})",
+            )
+        except Exception as e:
+            self.log("warning", f"Could not query storage parameters: {e}")
+
+    def connect(self, is_reconnect: bool = False) -> bool:
         self._cancel_requested = False
 
         if self.custom_da_path and not os.path.exists(self.custom_da_path):
@@ -241,69 +427,35 @@ class GoldEngine:
         da_source = "Custom" if self.custom_da_path else "Built-in"
         pl_source = "Custom" if self.custom_preloader_path else "Built-in"
 
-        self.log("info", "Starting device connection...")
-        self.log("info", "Target: Xiaomi Redmi Note 13 5G / 13R Pro / Poco X6 Neo (gold / iron • Dimensity 6080)")
-        self.log("info", f"DA file: {os.path.basename(da_path)} ({da_source})")
-        self.log("info", f"Preloader file: {os.path.basename(pl_path)} ({pl_source})")
-        if sys.platform.startswith("win32"):
-            self.log("info", f"Connection: {CONNECTION_MODES[self.connection_mode]}")
-        self.log("info", "Waiting for MediaTek PreLoader / BROM USB port...")
-        self.log("info", "HINT: Power off phone completely, then plug USB cable in without pressing buttons (or hold buttons for BROM).")
-
-        if self.progress_callback:
-            self.progress_callback(0, 100, "Waiting for MediaTek PreLoader / BROM USB... Plug USB now")
+        if is_reconnect:
+            self.log("info", "Waiting for device to reconnect in PreLoader / DA mode...")
+            if self.progress_callback:
+                self.progress_callback(0, 100, "Waiting for device to reconnect...")
+        else:
+            self.log("info", "Starting device connection...")
+            self.log("info", "Target: Xiaomi Redmi Note 13 5G / 13R Pro / Poco X6 Neo (gold / iron • Dimensity 6080)")
+            self.log("info", f"DA file: {os.path.basename(da_path)} ({da_source})")
+            self.log("info", f"Preloader file: {os.path.basename(pl_path)} ({pl_source})")
+            if sys.platform.startswith("win32"):
+                self.log("info", f"Connection: {CONNECTION_MODES[self.connection_mode]}")
+            self.log("info", "Waiting for MediaTek PreLoader / BROM USB port...")
+            self.log(
+                "info",
+                "HINT: Power off phone completely, then plug USB cable in without pressing buttons "
+                "(or reconnect if already in PreLoader / DA mode).",
+            )
+            if self.progress_callback:
+                self.progress_callback(0, 100, "Waiting for MediaTek PreLoader / BROM USB... Plug USB now")
 
         try:
             from mtkclient.config.mtk_config import MtkConfig
-            from mtkclient.Library.mtk_class import Mtk
             from mtkclient.Library.DA.mtk_da_handler import DaHandler
+            from mtkclient.Library.mtk_class import Mtk
             from mtkclient.Library.Partitions.gpt import GptSettings
 
             config = MtkConfig(loglevel=logging.INFO, gui=None, guiprogress=None)
             config.gpt_settings = GptSettings(0, 0, 0)
-
-            class ProgressProxy:
-                def __init__(proxy_self, engine):
-                    proxy_self.engine = engine
-                    proxy_self._last_emit = 0.0
-
-                def emit(proxy_self, pos, total=None):
-                    if total is None or total <= 0:
-                        total = getattr(proxy_self.engine, "_active_task_total_bytes", 0)
-                    now = time.monotonic()
-                    if pos > 0 and (total <= 0 or pos < total) and (now - proxy_self._last_emit) < 0.08:
-                        return
-                    proxy_self._last_emit = now
-
-                    if total > 0:
-                        pct = min(100, max(0, int((pos / total) * 100)))
-                        curr_mb = pos / (1024 * 1024)
-                        tot_mb = total / (1024 * 1024)
-                        if tot_mb >= 1.0:
-                            prog_str = f"{pct}% ({curr_mb:.1f} MB / {tot_mb:.1f} MB)"
-                        else:
-                            prog_str = f"{pct}% ({pos // 1024} KB / {total // 1024} KB)"
-                    else:
-                        pct = 0
-                        prog_str = f"{pos // 1024} KB"
-
-                    part_name = getattr(proxy_self.engine, "_current_partition_name", "")
-                    part_idx = getattr(proxy_self.engine, "_current_partition_index", 0)
-                    part_tot = getattr(proxy_self.engine, "_total_partitions", 0)
-
-                    if part_name:
-                        if part_tot > 1:
-                            status_msg = f"Flashing [{part_name}] ({part_idx}/{part_tot}) • {prog_str}"
-                        else:
-                            status_msg = f"Transferring [{part_name}] • {prog_str}"
-                    else:
-                        status_msg = f"Transferring • {prog_str}"
-
-                    if proxy_self.engine.progress_callback:
-                        proxy_self.engine.progress_callback(pos, total if total > 0 else 100, status_msg)
-
-            config.guiprogress = ProgressProxy(self)
-
+            config.guiprogress = _ProgressProxy(self)
             config.loader = da_path
             config.preloader_filename = pl_path
             if sys.platform.startswith("win32"):
@@ -315,34 +467,37 @@ class GoldEngine:
             self.mtk = Mtk(config=config, loglevel=logging.INFO)
             self.mtk.port.set_connection_mode(self.connection_mode)
             self.da_handler = DaHandler(self.mtk, logging.INFO)
-
-            root_logger = logging.getLogger()
-            mtk_logger = logging.getLogger("mtkclient")
-            mtk_logger.propagate = False
-            for h in list(mtk_logger.handlers):
-                if isinstance(h, MtkLogHandler):
-                    mtk_logger.removeHandler(h)
-            for h in list(root_logger.handlers):
-                if isinstance(h, MtkLogHandler):
-                    root_logger.removeHandler(h)
-
-            log_handler = MtkLogHandler(self)
-            mtk_logger.addHandler(log_handler)
-            root_logger.addHandler(log_handler)
+            self._attach_log_handlers()
 
             connected_device = False
+            attached_live_da = False
             prefer_serial = False
             problem_since = None
             problem_reported = False
+
             while not self._cancel_requested:
                 try:
                     if self.mtk.port.wait_for_device(max_attempts=1, wait=False, prefer_serial=prefer_serial):
                         if getattr(self.mtk.port.cdc, "connected", False):
                             if self.progress_callback:
                                 self.progress_callback(10, 100, "USB port detected! Initializing link...")
-                            self.log("info", "MediaTek USB port detected! Running handshake...")
+                            if is_reconnect:
+                                self.log("info", "Device reconnected in preloader mode...")
+                            else:
+                                self.log("info", "MediaTek USB port detected! Running handshake...")
+
+                            pid = getattr(self.mtk.port.cdc, "pid", None)
+                            if pid == DA_HIGHSPEED_PID:
+                                if self.progress_callback:
+                                    self.progress_callback(50, 100, "Active DA port detected! Resuming session...")
+                                if self._attach_active_da(da_path):
+                                    connected_device = True
+                                    attached_live_da = True
+                                    break
+
                             if self.progress_callback:
                                 self.progress_callback(20, 100, "MediaTek USB port detected! Running handshake...")
+
                             if self.mtk.preloader.init(maxtries=1):
                                 hwcode = getattr(self.mtk.config, "hwcode", 0)
                                 hw_sub = getattr(self.mtk.config, "hw_sub_code", 0)
@@ -352,14 +507,11 @@ class GoldEngine:
                                         "error",
                                         f"Unsupported device rejected! Detected HW code {hex(hwcode)} "
                                         f"(sub {hex(hw_sub)}). This tool ONLY supports Xiaomi gold/iron "
-                                        f"(Dimensity 6080 / MT6833 0x989)."
+                                        f"(Dimensity 6080 / MT6833 0x989).",
                                     )
                                     if self.progress_callback:
                                         self.progress_callback(0, 100, "Unsupported device rejected (gold/iron only)")
-                                    try:
-                                        self.mtk.port.close()
-                                    except Exception:
-                                        pass
+                                    self._close_port()
                                     self.is_connected = False
                                     self.device_info.connected = False
                                     return False
@@ -367,14 +519,19 @@ class GoldEngine:
                                 if self.progress_callback:
                                     self.progress_callback(30, 100, "Handshake accepted! Reading SoC info...")
                                 break
-                            else:
-                                self.log("warning", "Handshake timed out; waiting for USB port...")
-                                if sys.platform.startswith("win32") or sys.platform.startswith("darwin"):
-                                    prefer_serial = not prefer_serial
-                                try:
-                                    self.mtk.port.close()
-                                except Exception:
-                                    pass
+
+                            # If PreLoader handshake didn't respond but link is still present,
+                            # the phone may already be sitting in DA2 from a prior session/replug.
+                            if self.mtk.port.is_link_present():
+                                if self._attach_active_da(da_path):
+                                    connected_device = True
+                                    attached_live_da = True
+                                    break
+
+                            self.log("warning", "Handshake timed out; waiting for USB port...")
+                            if sys.platform.startswith("win32") or sys.platform.startswith("darwin"):
+                                prefer_serial = not prefer_serial
+                            self._close_port()
                     else:
                         prefer_serial = False
                 except Exception as e:
@@ -395,23 +552,26 @@ class GoldEngine:
                     time.sleep(0.03)
 
             if not connected_device or self._cancel_requested:
-                self.log("warning", "Device connection cancelled or aborted.")
-                try:
-                    if self.mtk and hasattr(self.mtk, "port") and self.mtk.port:
-                        self.mtk.port.close()
-                except Exception:
-                    pass
+                if not is_reconnect:
+                    self.log("warning", "Device connection cancelled or aborted.")
+                self._close_port()
                 return False
 
             is_brom = bool(getattr(self.mtk.config, "is_brom", False))
-            if is_brom:
+            if attached_live_da:
+                self.device_info.connection_mode = "PreLoader USB / XFlash DA (Resumed)"
+            elif is_brom:
                 self.log("success", "MediaTek BROM USB Port Detected!")
                 self.device_info.connection_mode = "BROM USB / XFlash DA"
             else:
                 self.log("success", "MediaTek PreLoader USB VCOM Port Detected!")
                 self.device_info.connection_mode = "PreLoader USB / XFlash DA"
-            link = getattr(self.mtk.port.cdc, "portname", None) if self.mtk.port.cdc.is_serial else \
-                getattr(self.mtk.port.cdc, "active_backend_name", None)
+
+            link = (
+                getattr(self.mtk.port.cdc, "portname", None)
+                if self.mtk.port.cdc.is_serial
+                else getattr(self.mtk.port.cdc, "active_backend_name", None)
+            )
             if link:
                 self.device_info.connection_mode += f" ({link})"
 
@@ -420,95 +580,197 @@ class GoldEngine:
             self.device_info.port = str(port_name)
             self.device_info.cpu = "Dimensity 6080"
             self.device_info.hw_code = hex(getattr(self.mtk.config, "hwcode", 0x989))
-            self.device_info.hw_sub_code = hex(getattr(self.mtk.config, "hw_sub_code", 0x8a00))
-            self.device_info.hw_ver = hex(getattr(self.mtk.config, "hwver", 0xca00))
+            self.device_info.hw_sub_code = hex(getattr(self.mtk.config, "hw_sub_code", 0x8A00))
+            self.device_info.hw_ver = hex(getattr(self.mtk.config, "hwver", 0xCA00))
             self.device_info.sw_ver = hex(getattr(self.mtk.config, "swver", 0x0))
 
-            socid = getattr(self.mtk.config, "socid", b"")
-            if socid and isinstance(socid, (bytes, bytearray)):
-                self.device_info.soc_id = socid.hex().upper()
-                self.log("success", f"SOC_ID detected: {self.device_info.soc_id}")
-            elif isinstance(socid, str) and socid and socid != "-":
-                self.device_info.soc_id = socid
-                self.log("success", f"SOC_ID detected: {self.device_info.soc_id}")
+            if not attached_live_da:
+                socid = getattr(self.mtk.config, "socid", b"")
+                if socid and isinstance(socid, (bytes, bytearray)):
+                    self.device_info.soc_id = socid.hex().upper()
+                    self.log("success", f"SOC_ID detected: {self.device_info.soc_id}")
+                elif isinstance(socid, str) and socid and socid != "-":
+                    self.device_info.soc_id = socid
+                    self.log("success", f"SOC_ID detected: {self.device_info.soc_id}")
+                else:
+                    self.device_info.soc_id = ""
+
+                tc = getattr(self.mtk.config, "target_config", {})
+                if tc:
+                    self.device_info.sbc_enabled = bool(tc.get("sbc", True))
+                    self.device_info.sla_enabled = bool(tc.get("sla", True))
+                    self.device_info.daa_enabled = bool(tc.get("daa", True))
+                    self.log(
+                        "info",
+                        f"Hardware Security: SBC={self.device_info.sbc_enabled}, "
+                        f"SLA={self.device_info.sla_enabled}, DAA={self.device_info.daa_enabled}",
+                    )
+
+                if self.progress_callback:
+                    self.progress_callback(
+                        40, 100,
+                        f"Hardware Security verified: SBC={self.device_info.sbc_enabled}, SLA={self.device_info.sla_enabled}",
+                    )
+                    self.progress_callback(50, 100, "Uploading Stage 1 Download-Agent (0x200000)...")
+
+                self.log("info", "Uploading Stage 1 Download-Agent (0x200000)...")
+                self.mtk = self.da_handler.configure_da(self.mtk)
+                if self.mtk is None or self.mtk.daloader is None:
+                    self.log("error", "Failed to configure DA stage!")
+                    return False
+
+                if self.progress_callback:
+                    self.progress_callback(85, 100, "DA Stage 1 & Stage 2 uploaded successfully!")
+                self.log("success", "DA Stage 1 & Stage 2 uploaded successfully!")
+                self.log("success", "SLA Security Policy bypass accepted by hardware.")
             else:
-                self.device_info.soc_id = ""
-
-            tc = getattr(self.mtk.config, "target_config", {})
-            if tc:
-                self.device_info.sbc_enabled = bool(tc.get("sbc", True))
-                self.device_info.sla_enabled = bool(tc.get("sla", True))
-                self.device_info.daa_enabled = bool(tc.get("daa", True))
-                self.log("info", f"Hardware Security: SBC={self.device_info.sbc_enabled}, SLA={self.device_info.sla_enabled}, DAA={self.device_info.daa_enabled}")
-
-            if self.progress_callback:
-                self.progress_callback(40, 100, f"Hardware Security verified: SBC={self.device_info.sbc_enabled}, SLA={self.device_info.sla_enabled}")
-
-            if self.progress_callback:
-                self.progress_callback(50, 100, "Uploading Stage 1 Download-Agent (0x200000)...")
-            self.log("info", "Uploading Stage 1 Download-Agent (0x200000)...")
-            self.mtk = self.da_handler.configure_da(self.mtk)
-            if self.mtk is None or self.mtk.daloader is None:
-                self.log("error", "Failed to configure DA stage!")
-                return False
-
-            if self.progress_callback:
-                self.progress_callback(85, 100, "DA Stage 1 & Stage 2 uploaded successfully!")
-            self.log("success", "DA Stage 1 & Stage 2 uploaded successfully!")
-            self.log("success", "SLA Security Policy bypass accepted by hardware.")
+                if self.progress_callback:
+                    self.progress_callback(85, 100, "Resumed active Stage 2 Download-Agent session!")
+                self.log("success", "Resumed active DA Stage 2 session!")
 
             self.log("info", "Reading device storage configuration...")
             if self.progress_callback:
                 self.progress_callback(90, 100, "Reading device storage configuration (UFS 2.2)...")
-            storage_info = StorageInfo()
-            try:
-                daxflash = getattr(self.mtk.daloader.da, "daxflash", self.mtk.daloader.da)
-                ufs_obj = getattr(daxflash, "ufs", getattr(self.mtk.daloader.daconfig.storage, "ufs", None))
-                if ufs_obj and getattr(ufs_obj, "type", 0) != 0:
-                    storage_info.storage_type = "UFS 2.2"
-                    storage_info.block_size = getattr(ufs_obj, "block_size", 4096)
-                    if hasattr(ufs_obj, "cid") and ufs_obj.cid:
-                        cid_bytes = ufs_obj.cid
-                        storage_info.vendor_id = hex(cid_bytes[0])
-                        try:
-                            storage_info.ufs_id = cid_bytes[2:].decode("ascii", errors="ignore").strip().replace("\x00", "")
-                        except Exception:
-                            storage_info.ufs_id = cid_bytes.hex()
-                        storage_info.vendor_name = f"{storage_info.vendor_id} ({storage_info.ufs_id or 'Micron / UFS'})"
-                    if getattr(ufs_obj, "lu0_size", 0) > 0:
-                        cap_gb = ufs_obj.lu0_size / (1024 ** 3)
-                        storage_info.userarea_size = f"{cap_gb:.2f} GB"
-                self.device_info.storage = storage_info
-                self.log("success", f"Storage detected: {storage_info.storage_type} (Capacity: {storage_info.userarea_size}, Blocksize: {hex(storage_info.block_size)})")
-            except Exception as e:
-                self.log("warning", f"Could not query storage parameters: {e}")
+            self._populate_storage_info()
 
             if self.progress_callback:
-                self.progress_callback(95, 100, "Reading GPT Partition Table from UFS storage...")
-            self.log("info", "Reading GPT Partition Table from UFS storage...")
+                self.progress_callback(95, 100, "Reading GPT & Dynamic Partition Tables from UFS storage...")
+            self.log("info", "Reading GPT & Dynamic Partition Tables from UFS storage...")
             partitions = self.refresh_partitions()
+            logical_count = sum(1 for p in partitions if p.is_logical)
+            gpt_count = len(partitions) - logical_count
             if not partitions:
                 self.log("warning", "GPT table empty or unreadable.")
+            elif logical_count:
+                self.log(
+                    "success",
+                    f"Successfully loaded {gpt_count} GPT + {logical_count} dynamic (super) partitions!",
+                )
             else:
-                self.log("success", f"Successfully loaded {len(partitions)} GPT partitions!")
+                self.log("success", f"Successfully loaded {gpt_count} GPT partitions!")
 
-            active_slot = self.detect_active_slot()
-            self.device_info.active_slot = active_slot
-            self._sync_partition_active_slots(active_slot)
+            active_slot = self.device_info.active_slot or "a"
             self.log("info", f"Active boot slot: [{active_slot}]")
 
             if self.progress_callback:
-                self.progress_callback(100, 100, f"Device Connected • {len(partitions)} GPT Partitions Loaded (Active slot: {active_slot})")
+                self.progress_callback(
+                    100, 100,
+                    f"Device Connected • {len(partitions)} Partitions Loaded (Active slot: {active_slot})",
+                )
 
             self.is_connected = True
             return True
 
         except Exception as e:
             self.log("error", f"Connection failed with error: {str(e)}")
-            import traceback
             self.log("debug", traceback.format_exc())
             self.is_connected = False
             return False
+
+    # -----------------------------------------------------------------------
+    # Partition discovery (GPT + Android dynamic partitions inside `super`)
+    # -----------------------------------------------------------------------
+
+    def _read_super_lp_metadata(
+        self, super_part: PartitionInfo, active_slot: str
+    ) -> Tuple[Optional[LpMetadata], bool]:
+        """Read and verify active LpMetadata from ``super``.
+
+        Returns ``(metadata, slots_identical)`` where ``slots_identical`` is True
+        when slot 0 and slot 1 have identical raw blobs (e.g. clean stock flash).
+        """
+        if not self.mtk or not self.mtk.daloader:
+            return None, False
+        try:
+            geom_len = LP_PARTITION_RESERVED_BYTES + LP_METADATA_GEOMETRY_SIZE * 2
+            head = self.mtk.daloader.readflash(
+                addr=super_part.offset_bytes,
+                length=geom_len,
+                filename="",
+                parttype="user",
+                display=False,
+            )
+            if not head or len(head) < geom_len:
+                return None, False
+
+            geometry = parse_geometry(bytes(head))
+            if geometry is None:
+                return None, False
+
+            preferred_slot = 1 if active_slot == "b" and geometry.metadata_slot_count > 1 else 0
+            slot_order = [preferred_slot] + [s for s in (0, 1) if s != preferred_slot and s < geometry.metadata_slot_count]
+
+            loaded_blobs: Dict[int, bytes] = {}
+            chosen_meta: Optional[LpMetadata] = None
+
+            for slot in slot_order:
+                for offset in (geometry.primary_slot_offset(slot), geometry.backup_slot_offset(slot)):
+                    raw = self.mtk.daloader.readflash(
+                        addr=super_part.offset_bytes + offset,
+                        length=geometry.metadata_max_size,
+                        filename="",
+                        parttype="user",
+                        display=False,
+                    )
+                    if not raw or len(raw) < geometry.metadata_max_size:
+                        continue
+                    blob = bytes(raw)
+                    meta = parse_metadata_blob(blob, geometry, slot_index=slot)
+                    if meta is not None:
+                        loaded_blobs[slot] = blob
+                        if chosen_meta is None:
+                            chosen_meta = meta
+                        break
+
+            slots_identical = (
+                0 in loaded_blobs
+                and 1 in loaded_blobs
+                and loaded_blobs[0] == loaded_blobs[1]
+            )
+            return chosen_meta, slots_identical
+        except Exception as e:
+            self.log("debug", f"Could not parse super dynamic partition metadata: {e}")
+            return None, False
+
+    def _write_super_lp_metadata(
+        self,
+        super_part: PartitionInfo,
+        meta: LpMetadata,
+        slots_to_update: List[int],
+    ) -> bool:
+        """Write serialized LpMetadata to both primary and backup copies of each slot and verify."""
+        blob = serialize_metadata(meta)
+        geom = meta.geometry
+        for slot in slots_to_update:
+            for label, rel_off in (
+                (f"primary slot {slot}", geom.primary_slot_offset(slot)),
+                (f"backup slot {slot}", geom.backup_slot_offset(slot)),
+            ):
+                abs_off = super_part.offset_bytes + rel_off
+                ok = self.mtk.daloader.writeflash(
+                    addr=abs_off,
+                    length=len(blob),
+                    filename="",
+                    offset=0,
+                    parttype="user",
+                    wdata=blob,
+                    display=False,
+                    partname="",
+                )
+                if not ok:
+                    self.log("error", f"Failed writing super metadata ({label}) at 0x{abs_off:x}")
+                    return False
+                verify_raw = self.mtk.daloader.readflash(
+                    addr=abs_off,
+                    length=len(blob),
+                    filename="",
+                    parttype="user",
+                    display=False,
+                )
+                if not verify_raw or bytes(verify_raw[: len(blob)]) != blob:
+                    self.log("error", f"Readback verification failed for super metadata ({label})")
+                    return False
+        return True
 
     def refresh_partitions(self) -> List[PartitionInfo]:
         if not self.mtk or not self.mtk.daloader:
@@ -519,14 +781,14 @@ class GoldEngine:
                 from mtkclient.Library.Partitions.gpt import GptSettings
                 self.mtk.config.gpt_settings = GptSettings(0, 0, 0)
 
-            data, guid_gpt = self.mtk.daloader.get_gpt()
+            _data, guid_gpt = self.mtk.daloader.get_gpt()
             if not guid_gpt:
                 return []
 
             entries = getattr(guid_gpt, "partentries", guid_gpt if isinstance(guid_gpt, list) else [])
-            pagesize = getattr(guid_gpt, "sectorsize", getattr(self.mtk.config, "pagesize", 512))
+            pagesize = getattr(guid_gpt, "sectorsize", getattr(self.mtk.config, "pagesize", 512)) or 512
 
-            part_list = []
+            part_list: List[PartitionInfo] = []
             for idx, part in enumerate(entries):
                 name = getattr(part, "name", f"part_{idx}")
                 start_lba = getattr(part, "sector", 0)
@@ -534,9 +796,8 @@ class GoldEngine:
                     start_lba = part.first_lba
 
                 num_sectors = getattr(part, "sectors", 0)
-                if not num_sectors and hasattr(part, "last_lba"):
-                    if part.last_lba >= start_lba:
-                        num_sectors = (part.last_lba - start_lba + 1)
+                if not num_sectors and hasattr(part, "last_lba") and part.last_lba >= start_lba:
+                    num_sectors = part.last_lba - start_lba + 1
 
                 offset_bytes = start_lba * pagesize
                 size_bytes = num_sectors * pagesize
@@ -547,18 +808,19 @@ class GoldEngine:
                 type_guid = getattr(part, "type", b"")
                 type_str = type_guid.hex() if isinstance(type_guid, bytes) else str(type_guid)
 
-                p_info = PartitionInfo(
-                    index=idx + 1,
-                    name=name,
-                    start_sector=start_lba,
-                    num_sectors=num_sectors,
-                    offset_bytes=offset_bytes,
-                    size_bytes=size_bytes,
-                    unique_guid=unique_str,
-                    type_guid=type_str,
-                    is_active_slot=name.endswith("_a")
+                part_list.append(
+                    PartitionInfo(
+                        index=idx + 1,
+                        name=name,
+                        start_sector=start_lba,
+                        num_sectors=num_sectors,
+                        offset_bytes=offset_bytes,
+                        size_bytes=size_bytes,
+                        unique_guid=unique_str,
+                        type_guid=type_str,
+                        is_active_slot=name.endswith("_a"),
+                    )
                 )
-                part_list.append(p_info)
 
             if not any(p.name.lower() == "frp" for p in part_list):
                 frp_offset = 0x2B08000
@@ -566,17 +828,17 @@ class GoldEngine:
                 frp_part = PartitionInfo(
                     index=0,
                     name="frp",
-                    start_sector=frp_offset // pagesize if pagesize else 11016,
-                    num_sectors=frp_size // pagesize if pagesize else 256,
+                    start_sector=frp_offset // pagesize,
+                    num_sectors=frp_size // pagesize,
                     offset_bytes=frp_offset,
                     size_bytes=frp_size,
                     unique_guid="5f6a2c79-6617-4b85-02ac-c2975a14d2d7",
                     type_guid="EFI_BASIC_DATA",
-                    is_active_slot=False
+                    is_active_slot=False,
                 )
                 insert_idx = next(
                     (i for i, p in enumerate(part_list) if p.offset_bytes > frp_offset),
-                    len(part_list)
+                    len(part_list),
                 )
                 part_list.insert(insert_idx, frp_part)
 
@@ -606,7 +868,7 @@ class GoldEngine:
                 size_bytes=boot2_size,
                 unique_guid="UFS_BOOT2_LUN2",
                 type_guid="BOOTLOADER_ROM",
-                is_active_slot=False
+                is_active_slot=False,
             )
             preloader_a = PartitionInfo(
                 index=1,
@@ -617,24 +879,71 @@ class GoldEngine:
                 size_bytes=boot1_size,
                 unique_guid="UFS_BOOT1_LUN1",
                 type_guid="BOOTLOADER_ROM",
-                is_active_slot=True
+                is_active_slot=True,
             )
             part_list.insert(0, preloader_b)
             part_list.insert(0, preloader_a)
+
+            # Set GPT list temporarily so detect_active_slot() can locate misc/para
+            self.device_info.partitions = part_list
+            active_slot = self.detect_active_slot()
+            self.device_info.active_slot = active_slot
+
+            # Parse Android dynamic logical partitions inside `super` (system, product, vendor, vendor_dlkm, etc.)
+            super_part = next((p for p in part_list if p.name.lower() == "super"), None)
+            if super_part is not None:
+                lp_meta, _ = self._read_super_lp_metadata(super_part, active_slot)
+                if lp_meta is not None and lp_meta.partitions:
+                    existing_names = {p.name.lower() for p in part_list}
+                    super_idx = part_list.index(super_part)
+                    logical_entries: List[PartitionInfo] = []
+                    for lp_part in lp_meta.partitions:
+                        if lp_part.name.lower() in existing_names:
+                            continue
+                        exts = lp_meta.get_partition_extents(lp_part)
+                        ext_tuples = [(e.target_type, e.offset_bytes, e.size_bytes) for e in exts]
+                        total_size = sum(e.size_bytes for e in exts)
+                        first_linear = next(
+                            (e.offset_bytes for e in exts if e.target_type == LP_TARGET_TYPE_LINEAR),
+                            0,
+                        )
+                        abs_offset = super_part.offset_bytes + first_linear if total_size > 0 else super_part.offset_bytes
+                        group_name = lp_meta.get_group_name(lp_part)
+                        logical_entries.append(
+                            PartitionInfo(
+                                index=0,
+                                name=lp_part.name,
+                                start_sector=abs_offset // pagesize,
+                                num_sectors=total_size // pagesize,
+                                offset_bytes=abs_offset,
+                                size_bytes=total_size,
+                                unique_guid=f"SUPER ({group_name})",
+                                type_guid="ANDROID_DYNAMIC",
+                                is_active_slot=lp_part.name.lower().endswith(f"_{active_slot}"),
+                                is_logical=True,
+                                logical_group=group_name,
+                                logical_extents=ext_tuples,
+                                super_offset_bytes=super_part.offset_bytes,
+                            )
+                        )
+                        existing_names.add(lp_part.name.lower())
+                    # Insert right after `super` so logical partitions stay grouped logically
+                    for offset_i, lp_entry in enumerate(logical_entries, start=1):
+                        part_list.insert(super_idx + offset_i, lp_entry)
 
             for i, p in enumerate(part_list):
                 p.index = i + 1
 
             self.device_info.partitions = part_list
+            self._sync_partition_active_slots(active_slot)
             return part_list
         except Exception as e:
             self.log("error", f"Failed to read GPT: {e}")
-            import traceback
             self.log("debug", traceback.format_exc())
             return []
 
     def _find_bootctrl_partition(self) -> Optional[PartitionInfo]:
-        parts = getattr(self.device_info, "partitions", None) or []
+        parts = self.device_info.partitions or []
         for name in ("misc", "para"):
             match = next((p for p in parts if p.name.lower() == name), None)
             if match is not None:
@@ -643,7 +952,7 @@ class GoldEngine:
 
     def _sync_partition_active_slots(self, active_slot: str):
         suffix = f"_{(active_slot or 'a').strip().lstrip('_').lower()}"
-        for p in getattr(self.device_info, "partitions", None) or []:
+        for p in self.device_info.partitions or []:
             p.is_active_slot = p.name.lower().endswith(suffix)
 
     def detect_active_slot(self) -> str:
@@ -657,7 +966,7 @@ class GoldEngine:
                     length=4096,
                     filename="",
                     parttype="user",
-                    display=False
+                    display=False,
                 )
                 slot = parse_active_slot_from_misc(data)
                 if slot:
@@ -724,7 +1033,11 @@ class GoldEngine:
 
             if self.progress_callback:
                 self.progress_callback(50, 100, f"Updating active boot slot (_{current_slot} -> _{new_slot})...")
-            self.log("info", f"Writing updated boot_control (_{current_slot} -> _{new_slot}) to [{target.name}+0x{BOOTCTRL_OFFSET:x}] via DA SET_RSC_INFO...")
+            self.log(
+                "info",
+                f"Writing updated boot_control (_{current_slot} -> _{new_slot}) to "
+                f"[{target.name}+0x{BOOTCTRL_OFFSET:x}] via DA SET_RSC_INFO...",
+            )
 
             if not daxflash.set_rsc_info(target.name, BOOTCTRL_OFFSET, new_chunk):
                 self.log("error", f"DA SET_RSC_INFO failed while updating [{target.name}].")
@@ -744,12 +1057,13 @@ class GoldEngine:
                 return None
             verify_data = bytes(verify_raw)
 
-            if verify_data[BOOTCTRL_OFFSET:BOOTCTRL_OFFSET + RSC_WRITE_SIZE] != new_chunk:
+            if verify_data[BOOTCTRL_OFFSET : BOOTCTRL_OFFSET + RSC_WRITE_SIZE] != new_chunk:
                 self.log("error", "Readback verification failed: boot control chunk mismatch after SET_RSC_INFO.")
                 return None
             if (
                 verify_data[:BOOTCTRL_OFFSET] != orig_data[:BOOTCTRL_OFFSET]
-                or verify_data[BOOTCTRL_OFFSET + RSC_WRITE_SIZE:4096] != orig_data[BOOTCTRL_OFFSET + RSC_WRITE_SIZE:4096]
+                or verify_data[BOOTCTRL_OFFSET + RSC_WRITE_SIZE : 4096]
+                != orig_data[BOOTCTRL_OFFSET + RSC_WRITE_SIZE : 4096]
             ):
                 self.log("error", f"Readback verification failed: surrounding data in [{target.name}] was altered.")
                 return None
@@ -758,11 +1072,11 @@ class GoldEngine:
                 return None
 
             self.device_info.active_slot = new_slot
-            self._sync_partition_active_slots(new_slot)
+            self.refresh_partitions()
             self.log(
                 "success",
                 f"Active boot slot changed from [_{current_slot}] to [_{new_slot}] and verified! "
-                f"PreLoader will automatically sync the UFS boot partition on the next reboot."
+                f"PreLoader will automatically sync the UFS boot partition on the next reboot.",
             )
             if self.progress_callback:
                 self.progress_callback(100, 100, f"Active boot slot changed to _{new_slot}")
@@ -771,15 +1085,86 @@ class GoldEngine:
             self.log("error", f"Failed to change boot slot: {e}")
             return None
 
+    # -----------------------------------------------------------------------
+    # Partition Read / Write / Erase (physical GPT + dynamic `super` logical)
+    # -----------------------------------------------------------------------
+
+    def _find_partition(self, part_name: str, allow_slot_fallback: bool = False) -> Optional[PartitionInfo]:
+        low = part_name.lower()
+        part = next((p for p in self.device_info.partitions if p.name.lower() == low), None)
+        if part is not None or not allow_slot_fallback:
+            return part
+        active = (self.device_info.active_slot or "a").lower()
+        for suffix in (f"_{active}", "_a", "_b"):
+            part = next((p for p in self.device_info.partitions if p.name.lower() == f"{low}{suffix}"), None)
+            if part is not None:
+                return part
+        return None
+
+    def _read_logical_partition(self, part: PartitionInfo, out_filepath: str) -> bool:
+        if part.size_bytes <= 0 or not part.logical_extents:
+            self.log("error", f"Logical partition [{part.name}] is currently empty (0 B) in super.")
+            return False
+
+        # Fast path: single linear extent -> direct DA streaming read
+        if len(part.logical_extents) == 1 and part.logical_extents[0][0] == LP_TARGET_TYPE_LINEAR:
+            _ttype, ext_off, ext_len = part.logical_extents[0]
+            return bool(
+                self.mtk.daloader.readflash(
+                    addr=part.super_offset_bytes + ext_off,
+                    length=ext_len,
+                    filename=out_filepath,
+                    parttype="user",
+                    display=True,
+                )
+            )
+
+        # Multi-extent or ZERO-extent logical partition
+        chunk_max = 8 * 1024 * 1024
+        bytes_done = 0
+        with open(out_filepath, "wb") as out_f:
+            for ttype, ext_off, ext_len in part.logical_extents:
+                if self._cancel_requested:
+                    return False
+                remaining = ext_len
+                cur_off = ext_off
+                while remaining > 0:
+                    if self._cancel_requested:
+                        return False
+                    step = min(remaining, chunk_max)
+                    if ttype == LP_TARGET_TYPE_ZERO:
+                        out_f.write(b"\x00" * step)
+                    else:
+                        buf = self.mtk.daloader.readflash(
+                            addr=part.super_offset_bytes + cur_off,
+                            length=step,
+                            filename="",
+                            parttype="user",
+                            display=False,
+                        )
+                        if not buf or len(buf) < step:
+                            return False
+                        out_f.write(buf)
+                    bytes_done += step
+                    cur_off += step
+                    remaining -= step
+                    if self.progress_callback:
+                        self.progress_callback(
+                            bytes_done,
+                            part.size_bytes,
+                            f"Transferring [{part.name}] • {int(bytes_done * 100 / part.size_bytes)}%",
+                        )
+        return True
+
     def read_partition(self, part_name: str, out_filepath: str) -> bool:
         if not self.is_connected or not self.mtk or not self.mtk.daloader:
             self.log("error", "Device is not connected.")
             return False
 
         self._cancel_requested = False
-        target_part = next((p for p in self.device_info.partitions if p.name.lower() == part_name.lower()), None)
+        target_part = self._find_partition(part_name)
         if not target_part:
-            self.log("error", f"Partition '{part_name}' not found in GPT table!")
+            self.log("error", f"Partition '{part_name}' not found in partition table!")
             return False
 
         self._active_task_total_bytes = target_part.size_bytes
@@ -787,38 +1172,179 @@ class GoldEngine:
         self._current_partition_index = 1
         self._total_partitions = 1
 
-        self.log("info", f"Reading partition [{part_name}] ({target_part.human_size}) to: {out_filepath}")
+        self.log("info", f"Reading partition [{target_part.name}] ({target_part.human_size}) to: {out_filepath}")
         try:
-            target_low = target_part.name.lower()
-            if target_low in ["preloader", "preloader_a", "boot1", "lu1"]:
-                parttype = "boot1"
-                addr = 0
-            elif target_low in ["preloader_b", "boot2", "lu2"]:
-                parttype = "boot2"
-                addr = 0
+            if target_part.is_logical:
+                res = self._read_logical_partition(target_part, out_filepath)
             else:
-                parttype = "user"
-                addr = target_part.offset_bytes
-            length = target_part.size_bytes
+                target_low = target_part.name.lower()
+                if target_low in ("preloader", "preloader_a", "boot1", "lu1"):
+                    parttype, addr = "boot1", 0
+                elif target_low in ("preloader_b", "boot2", "lu2"):
+                    parttype, addr = "boot2", 0
+                else:
+                    parttype, addr = "user", target_part.offset_bytes
 
-            res = self.mtk.daloader.readflash(
-                addr=addr,
-                length=length,
-                filename=out_filepath,
-                parttype=parttype,
-                display=True
-            )
+                res = self.mtk.daloader.readflash(
+                    addr=addr,
+                    length=target_part.size_bytes,
+                    filename=out_filepath,
+                    parttype=parttype,
+                    display=True,
+                )
+
             if res:
-                self.log("success", f"Successfully read [{part_name}] to {out_filepath}")
+                self.log("success", f"Successfully read [{target_part.name}] to {out_filepath}")
                 return True
-            else:
-                self.log("error", f"Failed reading partition [{part_name}]")
-                return False
+            self.log("error", f"Failed reading partition [{target_part.name}]")
+            return False
         except Exception as e:
-            self.log("error", f"Exception reading [{part_name}]: {e}")
+            self.log("error", f"Exception reading [{target_part.name}]: {e}")
             return False
 
-    def write_partition(self, part_name: str, in_filepath: str) -> bool:
+    def _write_extent_range(
+        self,
+        super_offset: int,
+        extents: List[Tuple[int, int, int]],
+        logical_offset: int,
+        data: bytes,
+    ) -> bool:
+        """Write ``data`` at ``logical_offset`` across a logical partition's linear extents."""
+        pos = 0
+        rem = len(data)
+        cur_logical = 0
+        for ttype, ext_off, ext_len in extents:
+            if rem <= 0:
+                break
+            ext_end = cur_logical + ext_len
+            if logical_offset + pos < ext_end and logical_offset + pos + rem > cur_logical:
+                if ttype != LP_TARGET_TYPE_LINEAR:
+                    raise IOError("Cannot write into a ZERO logical extent")
+                delta = (logical_offset + pos) - cur_logical
+                take = min(rem, ext_len - delta)
+                abs_addr = super_offset + ext_off + delta
+                chunk = data[pos : pos + take]
+                ok = self.mtk.daloader.writeflash(
+                    addr=abs_addr,
+                    length=len(chunk),
+                    filename="",
+                    offset=0,
+                    parttype="user",
+                    wdata=chunk,
+                    display=False,
+                    partname="",
+                )
+                if not ok:
+                    return False
+                pos += take
+                rem -= take
+            cur_logical = ext_end
+        return rem == 0
+
+    def _write_logical_partition(self, target_part: PartitionInfo, in_filepath: str) -> bool:
+        super_part = self._find_partition("super")
+        if super_part is None:
+            self.log("error", "Physical 'super' partition not found in GPT table!")
+            return False
+
+        active_slot = self.device_info.active_slot or "a"
+        lp_meta, slots_identical = self._read_super_lp_metadata(super_part, active_slot)
+        if lp_meta is None:
+            self.log("error", "Could not read Android dynamic partition metadata from 'super'.")
+            return False
+
+        sparse_info = parse_sparse_header(in_filepath)
+        required_size = sparse_info.unpacked_size if sparse_info else os.path.getsize(in_filepath)
+        if required_size <= 0:
+            self.log("error", f"Image file is empty: {in_filepath}")
+            return False
+
+        lp_part, meta_changed = resize_logical_partition(lp_meta, target_part.name, required_size)
+        new_extents = [
+            (e.target_type, e.offset_bytes, e.size_bytes)
+            for e in lp_meta.get_partition_extents(lp_part)
+        ]
+
+        if meta_changed:
+            self.log(
+                "info",
+                f"Resized logical partition [{target_part.name}] in super metadata "
+                f"({target_part.size_bytes} -> {lp_meta.get_partition_size(lp_part)} bytes).",
+            )
+
+        self._active_task_total_bytes = required_size
+        self._current_partition_name = target_part.name
+
+        if sparse_info is not None:
+            self.log(
+                "info",
+                f"Flashing Android sparse image [{os.path.basename(in_filepath)}] "
+                f"(unpacked {required_size} bytes) to logical partition [{target_part.name}]...",
+            )
+            written_logical = 0
+            for log_off, chunk in iter_sparse_writes(in_filepath, sparse_info, max_segment_bytes=8 * 1024 * 1024):
+                if self._cancel_requested:
+                    return False
+                if not self._write_extent_range(super_part.offset_bytes, new_extents, log_off, chunk):
+                    return False
+                written_logical = max(written_logical, log_off + len(chunk))
+                if self.progress_callback:
+                    pct = min(100, int(written_logical * 100 / required_size))
+                    self.progress_callback(
+                        written_logical,
+                        required_size,
+                        f"Flashing [{target_part.name}] • {pct}%",
+                    )
+        else:
+            self.log(
+                "info",
+                f"Flashing raw image [{os.path.basename(in_filepath)}] ({required_size} bytes) "
+                f"to logical partition [{target_part.name}]...",
+            )
+            if len(new_extents) == 1 and new_extents[0][0] == LP_TARGET_TYPE_LINEAR:
+                _ttype, ext_off, _ext_len = new_extents[0]
+                ok = self.mtk.daloader.writeflash(
+                    addr=super_part.offset_bytes + ext_off,
+                    length=required_size,
+                    filename=in_filepath,
+                    offset=0,
+                    parttype="user",
+                    display=True,
+                    partname="",
+                )
+                if not ok:
+                    return False
+            else:
+                chunk_max = 8 * 1024 * 1024
+                pos = 0
+                with open(in_filepath, "rb") as f:
+                    while pos < required_size:
+                        if self._cancel_requested:
+                            return False
+                        buf = f.read(min(chunk_max, required_size - pos))
+                        if not buf:
+                            break
+                        if not self._write_extent_range(super_part.offset_bytes, new_extents, pos, buf):
+                            return False
+                        pos += len(buf)
+                        if self.progress_callback:
+                            pct = min(100, int(pos * 100 / required_size))
+                            self.progress_callback(pos, required_size, f"Flashing [{target_part.name}] • {pct}%")
+
+        if meta_changed:
+            slots_to_update = [lp_meta.slot_index]
+            if slots_identical:
+                other = 1 - lp_meta.slot_index
+                if 0 <= other < lp_meta.geometry.metadata_slot_count:
+                    slots_to_update.append(other)
+            self.log("info", f"Updating super LpMetadata slot(s) {slots_to_update}...")
+            if not self._write_super_lp_metadata(super_part, lp_meta, slots_to_update):
+                return False
+            self.refresh_partitions()
+
+        return True
+
+    def write_partition(self, part_name: str, in_filepath: str, batch_mode: bool = False) -> bool:
         if not self.is_connected or not self.mtk or not self.mtk.daloader:
             self.log("error", "Device is not connected.")
             return False
@@ -828,13 +1354,27 @@ class GoldEngine:
             self.log("error", f"File not found: {in_filepath}")
             return False
 
-        target_part = next((p for p in self.device_info.partitions if p.name.lower() == part_name.lower()), None)
+        target_part = self._find_partition(part_name, allow_slot_fallback=True)
         if not target_part:
-            target_part = next((p for p in self.device_info.partitions if p.name.lower() == f"{part_name.lower()}_a"), None)
-
-        if not target_part:
-            self.log("error", f"Partition '{part_name}' not found in GPT table!")
+            self.log("error", f"Partition '{part_name}' not found in partition table!")
             return False
+
+        if not batch_mode:
+            self._current_partition_index = 1
+            self._total_partitions = 1
+        self._current_partition_name = target_part.name
+
+        if target_part.is_logical:
+            try:
+                ok = self._write_logical_partition(target_part, in_filepath)
+                if ok:
+                    self.log("success", f"Successfully flashed logical partition [{target_part.name}]!")
+                    return True
+                self.log("error", f"Failed to flash logical partition [{target_part.name}]")
+                return False
+            except Exception as e:
+                self.log("error", f"Exception writing logical partition [{target_part.name}]: {e}")
+                return False
 
         target_low = target_part.name.lower()
         flash_filepath = in_filepath
@@ -846,27 +1386,22 @@ class GoldEngine:
                     self.log("info", f"Prepared signed logo image for [{target_part.name}] (stock cert wrapper applied).")
 
             file_size = os.path.getsize(flash_filepath)
-
             if file_size > target_part.size_bytes:
-                self.log("error", f"File size ({file_size} bytes) exceeds partition capacity ({target_part.size_bytes} bytes)!")
+                self.log(
+                    "error",
+                    f"File size ({file_size} bytes) exceeds partition capacity ({target_part.size_bytes} bytes)!",
+                )
                 return False
 
             self._active_task_total_bytes = file_size
-            self._current_partition_name = target_part.name
 
             self.log("info", f"Writing [{os.path.basename(in_filepath)}] ({file_size} bytes) to partition [{target_part.name}]...")
-            if target_low in ["preloader", "preloader_a", "boot1", "lu1"]:
-                parttype = "boot1"
-                addr = 0
-                partname = "preloader"
-            elif target_low in ["preloader_b", "boot2", "lu2"]:
-                parttype = "boot2"
-                addr = 0
-                partname = "preloader_backup"
+            if target_low in ("preloader", "preloader_a", "boot1", "lu1"):
+                parttype, addr, partname = "boot1", 0, "preloader"
+            elif target_low in ("preloader_b", "boot2", "lu2"):
+                parttype, addr, partname = "boot2", 0, "preloader_backup"
             else:
-                parttype = "user"
-                addr = target_part.offset_bytes
-                partname = target_part.name
+                parttype, addr, partname = "user", target_part.offset_bytes, target_part.name
 
             res = self.mtk.daloader.writeflash(
                 addr=addr,
@@ -875,14 +1410,13 @@ class GoldEngine:
                 offset=0,
                 parttype=parttype,
                 display=True,
-                partname=partname
+                partname=partname,
             )
             if res:
                 self.log("success", f"Successfully flashed [{target_part.name}]!")
                 return True
-            else:
-                self.log("error", f"Failed to flash [{target_part.name}]")
-                return False
+            self.log("error", f"Failed to flash [{target_part.name}]")
+            return False
         except Exception as e:
             self.log("error", f"Exception writing [{target_part.name}]: {e}")
             return False
@@ -893,52 +1427,73 @@ class GoldEngine:
                 except OSError:
                     pass
 
-    def erase_partition(self, part_name: str) -> bool:
+    def erase_partition(self, part_name: str, batch_mode: bool = False) -> bool:
         if not self.is_connected or not self.mtk or not self.mtk.daloader:
             self.log("error", "Device is not connected.")
             return False
 
-        target_part = next((p for p in self.device_info.partitions if p.name.lower() == part_name.lower()), None)
+        target_part = self._find_partition(part_name)
         if not target_part:
             self.log("error", f"Partition '{part_name}' not found!")
             return False
 
         self._active_task_total_bytes = target_part.size_bytes
         self._current_partition_name = target_part.name
-        self._current_partition_index = 1
-        self._total_partitions = 1
+        if not batch_mode:
+            self._current_partition_index = 1
+            self._total_partitions = 1
 
-        self.log("warning", f"Formatting partition [{part_name}]...")
+        if target_part.is_logical:
+            if target_part.size_bytes <= 0 or not target_part.logical_extents:
+                self.log("info", f"Logical partition [{target_part.name}] is already empty (0 B).")
+                return True
+            self.log("warning", f"Formatting logical partition [{target_part.name}] inside super...")
+            try:
+                for ttype, ext_off, ext_len in target_part.logical_extents:
+                    if self._cancel_requested:
+                        return False
+                    if ttype != LP_TARGET_TYPE_LINEAR or ext_len <= 0:
+                        continue
+                    ok = self.mtk.daloader.formatflash(
+                        addr=target_part.super_offset_bytes + ext_off,
+                        length=ext_len,
+                        partitionname="",
+                        parttype="user",
+                        display=True,
+                    )
+                    if not ok:
+                        self.log("error", f"Failed to erase logical partition [{target_part.name}]")
+                        return False
+                self.log("success", f"Logical partition [{target_part.name}] erased successfully!")
+                return True
+            except Exception as e:
+                self.log("error", f"Exception erasing logical partition [{target_part.name}]: {e}")
+                return False
+
+        self.log("warning", f"Formatting partition [{target_part.name}]...")
         try:
             target_low = target_part.name.lower()
-            if target_low in ["preloader", "preloader_a", "boot1", "lu1"]:
-                parttype = "boot1"
-                addr = 0
-                length = target_part.size_bytes
-            elif target_low in ["preloader_b", "boot2", "lu2"]:
-                parttype = "boot2"
-                addr = 0
-                length = target_part.size_bytes
+            if target_low in ("preloader", "preloader_a", "boot1", "lu1"):
+                parttype, addr = "boot1", 0
+            elif target_low in ("preloader_b", "boot2", "lu2"):
+                parttype, addr = "boot2", 0
             else:
-                parttype = "user"
-                addr = target_part.offset_bytes
-                length = target_part.size_bytes
+                parttype, addr = "user", target_part.offset_bytes
 
             res = self.mtk.daloader.formatflash(
                 addr=addr,
-                length=length,
-                partitionname=part_name,
+                length=target_part.size_bytes,
+                partitionname=target_part.name,
                 parttype=parttype,
-                display=True
+                display=True,
             )
             if res:
-                self.log("success", f"Partition [{part_name}] erased successfully!")
+                self.log("success", f"Partition [{target_part.name}] erased successfully!")
                 return True
-            else:
-                self.log("error", f"Failed to erase [{part_name}]")
-                return False
+            self.log("error", f"Failed to erase [{target_part.name}]")
+            return False
         except Exception as e:
-            self.log("error", f"Exception erasing [{part_name}]: {e}")
+            self.log("error", f"Exception erasing [{target_part.name}]: {e}")
             return False
 
     def flash_scatter_partitions(self, partitions: List[Dict[str, str]]) -> bool:
@@ -966,9 +1521,8 @@ class GoldEngine:
 
             self._current_partition_index = idx + 1
             self._current_partition_name = part_name
-            self.log("info", f"[{idx+1}/{total}] Flashing [{part_name}] <= {os.path.basename(file_path)}")
-            ok = self.write_partition(part_name, file_path)
-            if not ok:
+            self.log("info", f"[{idx + 1}/{total}] Flashing [{part_name}] <= {os.path.basename(file_path)}")
+            if not self.write_partition(part_name, file_path, batch_mode=True):
                 self.log("error", f"Failed flashing partition [{part_name}]!")
                 success = False
                 break
@@ -984,18 +1538,16 @@ class GoldEngine:
             return False
 
         self.log("warning", "Starting Factory Reset: Formatting userdata, metadata & cache...")
-        wipe_targets = ["userdata", "metadata", "cache"]
         success_count = 0
 
-        for pname in wipe_targets:
-            part = next((p for p in self.device_info.partitions if p.name.lower() == pname), None)
+        for pname in ("userdata", "metadata", "cache"):
+            part = self._find_partition(pname)
             if not part:
                 self.log("info", f"Partition [{pname}] not found in GPT table (skipping).")
                 continue
 
             self.log("info", f"Formatting [{part.name}] ({part.human_size})...")
-            ok = self.erase_partition(part.name)
-            if ok:
+            if self.erase_partition(part.name):
                 self.log("success", f"Successfully formatted [{part.name}]!")
                 success_count += 1
             else:
@@ -1004,23 +1556,21 @@ class GoldEngine:
         if success_count > 0:
             self.log("success", f"Factory Reset Completed: {success_count} partition(s) successfully formatted!")
             return True
-        else:
-            self.log("error", "Failed to format any wipe partitions.")
-            return False
+        self.log("error", "Failed to format any wipe partitions.")
+        return False
 
     def erase_frp(self) -> bool:
         if not self.is_connected or not self.mtk or not self.mtk.daloader:
             self.log("error", "Device is not connected.")
             return False
 
-        part = next((p for p in self.device_info.partitions if p.name.lower() == "frp"), None)
+        part = self._find_partition("frp")
         if not part:
             self.log("error", "FRP partition ('frp') not found in partition table.")
             return False
 
         self.log("warning", f"Removing FRP Lock: erasing [{part.name}] ({part.human_size})...")
-        ok = self.erase_partition(part.name)
-        if ok:
+        if self.erase_partition(part.name):
             self.log("success", "FRP lock removed successfully (frp partition erased).")
             return True
         self.log("error", "Failed to erase FRP partition.")
@@ -1090,10 +1640,8 @@ class GoldEngine:
 
         if not self._flash_preloader_both_slots():
             return False
-
         if not self._flash_lk_both_slots(gold_lk, label="Unlocked LK (lk.img)"):
             return False
-
         if not self._wipe_userdata_and_metadata():
             return False
 
@@ -1114,10 +1662,8 @@ class GoldEngine:
 
         if not self._flash_preloader_both_slots():
             return False
-
         if not self._flash_lk_both_slots(gold_kaeru, label="Kaeru LK (gold-kaeru.bin)"):
             return False
-
         if not self._wipe_userdata_and_metadata():
             return False
 
@@ -1171,7 +1717,7 @@ class GoldEngine:
                         elif not self._cancel_requested:
                             self.log(
                                 "info",
-                                "DA fastboot reboot command sent. If the phone did not enter Fastboot automatically, hold Volume Down while it boots."
+                                "DA fastboot reboot command sent. If the phone did not enter Fastboot automatically, hold Volume Down while it boots.",
                             )
 
             if ok:
@@ -1190,22 +1736,8 @@ class GoldEngine:
     def disconnect(self, mark_cancelled: bool = True):
         if mark_cancelled:
             self._cancel_requested = True
-        try:
-            if self.mtk and hasattr(self.mtk, "port") and self.mtk.port:
-                if hasattr(self.mtk.port, "cdc") and self.mtk.port.cdc:
-                    try:
-                        self.mtk.port.cdc.close()
-                    except Exception:
-                        pass
-                if hasattr(self.mtk.port, "serial") and self.mtk.port.serial:
-                    try:
-                        self.mtk.port.serial.reset_input_buffer()
-                        self.mtk.port.serial.reset_output_buffer()
-                        self.mtk.port.serial.close()
-                    except Exception:
-                        pass
-        except Exception:
-            pass
+        self._close_port()
+        self._detach_log_handlers()
         self.is_connected = False
         self.device_info.connected = False
         self.log("info", "Disconnected from device.")

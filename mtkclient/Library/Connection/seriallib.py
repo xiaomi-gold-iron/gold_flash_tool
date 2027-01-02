@@ -97,10 +97,46 @@ class SerialClass(DeviceClass):
 
     def close(self, reset=False):
         if self.connected:
-            self.device.close()
-            del self.device
+            try:
+                if self.device is not None:
+                    self.device.close()
+            except Exception:
+                pass
             self.device = None
             self.connected = False
+
+    def is_link_present(self) -> bool:
+        dev = self.device
+        if not self.connected or dev is None:
+            return False
+        try:
+            if not getattr(dev, "is_open", False):
+                return False
+            _ = dev.in_waiting
+        except Exception:
+            return False
+        port_name = self.portname or self.port
+        if port_name and port_name != "DETECT":
+            try:
+                active_ports = {p.device for p in serial.tools.list_ports.comports()}
+                if port_name not in active_ports:
+                    return False
+            except Exception:
+                return False
+        return True
+
+    def drain(self, limit=0.2):
+        if not self.connected or self.device is None:
+            return
+        deadline = time.monotonic() + limit
+        try:
+            while time.monotonic() < deadline:
+                avail = getattr(self.device, "in_waiting", 0)
+                if avail <= 0:
+                    break
+                self.device.read(min(avail, 4096))
+        except Exception:
+            pass
 
     def detectdevices(self):
         ids = []

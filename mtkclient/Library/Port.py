@@ -96,6 +96,15 @@ class Port(metaclass=LogBase):
     def detectusbdevices(self, *args, **kwargs):
         return self.cdc.detectdevices(*args, **kwargs)
 
+    def is_link_present(self) -> bool:
+        cdc = getattr(self, "cdc", None)
+        if cdc is None:
+            return False
+        checker = getattr(cdc, "is_link_present", None)
+        if callable(checker):
+            return bool(checker())
+        return bool(getattr(cdc, "connected", False))
+
     def usbreadwrite(self, *args, **kwargs):
         return self.cdc.usbreadwrite(*args, **kwargs)
 
@@ -188,6 +197,13 @@ class Port(metaclass=LogBase):
                     if not ep_out(bytes([byte])):
                         raise ValueError("Write failed")
                     echo = bytes(ep_in(1, timeout=300))
+                    if idx == 0 and echo == b"\xa0":
+                        try:
+                            ep_in(None, timeout=20)
+                        except Exception:
+                            pass
+                        self.info("Device detected :)")
+                        return True
                     expected = ~byte & 0xFF
                     if idx == 0 and len(echo) > 1 and echo.endswith(bytes([expected])):
                         echo = echo[-1:]
@@ -322,6 +338,13 @@ class Port(metaclass=LogBase):
                         raise ValueError("Write failed")
 
                     echo = bytes(ep_in(maxinsize, timeout=400))
+                    if idx == 0 and echo == b"\xa0":
+                        try:
+                            ep_in(maxinsize, timeout=20)
+                        except Exception:
+                            pass
+                        self.info("Device detected :)")
+                        return True
                     expected = ~byte & 0xFF
                     if idx == 0 and len(echo) > 1 and echo.endswith(bytes([expected])):
                         echo = echo[-1:]

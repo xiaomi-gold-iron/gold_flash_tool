@@ -792,6 +792,31 @@ class UsbClass(DeviceClass):
         ids = [self.DeviceClass(cfg.idVendor, cfg.idProduct) for cfg in dev]
         return ids
 
+    def is_link_present(self) -> bool:
+        if not self.connected or self.device is None:
+            return False
+        try:
+            vid = getattr(self.device, "idVendor", None)
+            pid = getattr(self.device, "idProduct", None)
+            bus = getattr(self.device, "bus", None)
+            address = getattr(self.device, "address", None)
+            kwargs = {"find_all": True, "backend": self.backend}
+            if vid is not None:
+                kwargs["idVendor"] = vid
+            if pid is not None:
+                kwargs["idProduct"] = pid
+            devices = list(usb.core.find(**kwargs) or [])
+            if not devices:
+                return False
+            if bus is not None and address is not None:
+                return any(
+                    getattr(d, "bus", None) == bus and getattr(d, "address", None) == address
+                    for d in devices
+                )
+            return True
+        except Exception:
+            return False
+
     def usbwrite(self, data, pktsize=None):
         if pktsize is None:
             pktsize = len(data)

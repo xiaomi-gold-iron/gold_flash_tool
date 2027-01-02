@@ -618,6 +618,51 @@ class DAXFlash(metaclass=LogBase):
                 return "PMT"
         return 0
 
+    def probe_active_da(self, timeout_ms: int = 800) -> bool:
+        """Return True if an already-running Stage 2 XFlash DA responds on the open link."""
+        try:
+            if not self.xsend(self.cmd.DEVICE_CTRL):
+                return False
+            hdr = self.read_header(maxtimeout=timeout_ms)
+            if hdr is None or hdr[0] != self.cmd.MAGIC:
+                return False
+            st_raw = self.usbread(hdr[1], maxtimeout=timeout_ms)
+            if len(st_raw) < hdr[1]:
+                return False
+            st = unpack("<H", st_raw)[0] if hdr[1] == 2 else (unpack("<I", st_raw)[0] if hdr[1] == 4 else -1)
+            if st not in (0, 0xFEEEEEEF, 0xC0070004):
+                return False
+
+            if not self.xsend(self.cmd.GET_PACKET_LENGTH):
+                return False
+            hdr = self.read_header(maxtimeout=timeout_ms)
+            if hdr is None or hdr[0] != self.cmd.MAGIC:
+                return False
+            st_raw = self.usbread(hdr[1], maxtimeout=timeout_ms)
+            if len(st_raw) < hdr[1]:
+                return False
+            st = unpack("<H", st_raw)[0] if hdr[1] == 2 else (unpack("<I", st_raw)[0] if hdr[1] == 4 else -1)
+            if st not in (0, 0xFEEEEEEF, 0xC0070004):
+                return False
+
+            hdr = self.read_header(maxtimeout=timeout_ms)
+            if hdr is None or hdr[0] != self.cmd.MAGIC or hdr[1] < 4:
+                return False
+            resp = self.usbread(hdr[1], maxtimeout=timeout_ms)
+            if len(resp) < 4:
+                return False
+            # Consume trailing status
+            hdr = self.read_header(maxtimeout=timeout_ms)
+            if hdr is None or hdr[0] != self.cmd.MAGIC:
+                return False
+            st_raw = self.usbread(hdr[1], maxtimeout=timeout_ms)
+            if len(st_raw) < hdr[1]:
+                return False
+            st = unpack("<H", st_raw)[0] if hdr[1] == 2 else (unpack("<I", st_raw)[0] if hdr[1] == 4 else -1)
+            return st in (0, 0xC0010001, 0xFEEEEEEF, 0xC0070004)
+        except Exception:
+            return False
+
     def get_packet_length(self):
         resp = self.send_devctrl(self.cmd.GET_PACKET_LENGTH)
         if resp != b"" and len(resp) >= 4:
@@ -809,16 +854,13 @@ class DAXFlash(metaclass=LogBase):
         except Exception as e:
             self.error(f"Exception during readflash: {str(e)}")
         finally:
-            if filename and 'rq' in locals():
+            if filename and rq is not None:
                 try:
                     rq.put(None, timeout=1)
                 except Exception:
                     pass
                 if 'worker' in locals():
                     worker.join(timeout=10)
-        if filename:
-            rq.put(None)
-            worker.join(timeout=10)
         if display:
             pg.done()
         return buffer if filename == "" else False
