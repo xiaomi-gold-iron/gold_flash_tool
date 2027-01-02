@@ -1228,7 +1228,7 @@ class MainWindow(QMainWindow):
         self.row_st_block.set_value(f"{info.storage.block_size} bytes (0x{info.storage.block_size:x})")
         self.row_st_cap.set_value(info.storage.userarea_size)
         active_slot = (info.active_slot or "a").lower()
-        self.row_st_slot.set_value(f"Slot {active_slot.upper()} (_{active_slot})")
+        self.row_st_slot.set_value(f"Slot {active_slot.upper()}")
 
         self.part_table.load_partitions(info.partitions)
         if self.scatter_info:
@@ -2101,7 +2101,7 @@ class MainWindow(QMainWindow):
         elif task_type == "change_slot":
             if success and data:
                 slot = str(data).lower()
-                self.row_st_slot.set_value(f"Slot {slot.upper()} (_{slot})")
+                self.row_st_slot.set_value(f"Slot {slot.upper()}")
                 self._reload_partition_table()
                 self.status_label.setText(f"Active boot slot changed to _{data}!")
                 QMessageBox.information(

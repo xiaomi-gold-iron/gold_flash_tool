@@ -310,28 +310,86 @@ def _align_up(value: int, alignment: int) -> int:
     return ((value + alignment - 1) // alignment) * alignment
 
 
-def resize_logical_partition(meta: LpMetadata, part_name: str, new_size_bytes: int) -> Tuple[LpPartition, bool]:
+def ensure_logical_partition(
+    meta: LpMetadata,
+    part_name: str,
+    group_name: str = "",
+    attributes: int = 0x1,
+) -> Tuple[LpPartition, bool]:
+    """Return existing LpPartition or create one (and its group if missing)."""
+    for existing in meta.partitions:
+        if existing.name.lower() == part_name.lower():
+            return existing, False
+
+    grp_idx = 0
+    desired_group = group_name
+    if not desired_group:
+        if part_name.lower().endswith("_a"):
+            for g in meta.groups:
+                if g.name.endswith("_a"):
+                    desired_group = g.name
+                    break
+                if g.name.endswith("_b"):
+                    desired_group = g.name[:-2] + "_a"
+        elif part_name.lower().endswith("_b"):
+            for g in meta.groups:
+                if g.name.endswith("_b"):
+                    desired_group = g.name
+                    break
+                if g.name.endswith("_a"):
+                    desired_group = g.name[:-2] + "_b"
+
+    if desired_group:
+        found_grp = next((i for i, g in enumerate(meta.groups) if g.name == desired_group), None)
+        if found_grp is not None:
+            grp_idx = found_grp
+        else:
+            peer_name = (
+                desired_group[:-2] + "_b"
+                if desired_group.endswith("_a")
+                else (desired_group[:-2] + "_a" if desired_group.endswith("_b") else "")
+            )
+            peer_grp = next((g for g in meta.groups if g.name == peer_name), None)
+            max_sz = peer_grp.maximum_size if peer_grp is not None else 0
+            flags = peer_grp.flags if peer_grp is not None else 0
+            grp_idx = len(meta.groups)
+            meta.groups.append(LpGroup(desired_group, flags, max_sz))
+
+    new_part = LpPartition(part_name, attributes, 0, 0, grp_idx)
+    meta.partitions.append(new_part)
+    return new_part, True
+
+
+def resize_logical_partition(
+    meta: LpMetadata,
+    part_name: str,
+    new_size_bytes: int,
+    extra_used_ranges: Optional[List[Tuple[int, int]]] = None,
+    group_name: str = "",
+) -> Tuple[LpPartition, bool]:
     """Ensure logical partition has linear extents covering ``new_size_bytes``.
 
     Returns ``(partition, metadata_changed)``. Preserves all other partitions'
-    extents untouched, respects group ``maximum_size`` and block device bounds
-    and alignment, and allocates from free sector ranges inside ``super``.
+    extents untouched (including ``extra_used_ranges`` from peer metadata slots),
+    respects group ``maximum_size`` and block device bounds and alignment, and
+    allocates from free sector ranges inside ``super``.
     """
+    target, created = ensure_logical_partition(meta, part_name, group_name=group_name)
     target_idx = next(
-        (i for i, p in enumerate(meta.partitions) if p.name.lower() == part_name.lower()),
-        None,
+        i for i, p in enumerate(meta.partitions) if p.name.lower() == target.name.lower()
     )
-    if target_idx is None:
-        raise ValueError(f"Logical partition '{part_name}' not found in super metadata")
 
-    target = meta.partitions[target_idx]
     logical_blk = max(meta.geometry.logical_block_size, LP_SECTOR_SIZE)
     aligned_bytes = _align_up(max(0, new_size_bytes), logical_blk)
     needed_sectors = aligned_bytes // LP_SECTOR_SIZE
 
     cur_extents = meta.get_partition_extents(target)
     cur_sectors = sum(e.num_sectors for e in cur_extents)
-    if needed_sectors == cur_sectors and all(e.target_type == LP_TARGET_TYPE_LINEAR for e in cur_extents):
+    if (
+        not created
+        and needed_sectors == cur_sectors
+        and all(e.target_type == LP_TARGET_TYPE_LINEAR for e in cur_extents)
+    ):
         return target, False
 
     if not meta.block_devices:
@@ -358,7 +416,7 @@ def resize_logical_partition(meta: LpMetadata, part_name: str, new_size_bytes: i
                     f"'{grp.name}' ({free_grp} bytes free of {grp.maximum_size} bytes)"
                 )
 
-    # Build sorted list of occupied sector intervals from all OTHER partitions
+    # Build sorted list of occupied sector intervals from all OTHER partitions (and peer slots)
     occupied: List[Tuple[int, int]] = []
     for i, p in enumerate(meta.partitions):
         if i == target_idx:
@@ -366,6 +424,10 @@ def resize_logical_partition(meta: LpMetadata, part_name: str, new_size_bytes: i
         for e in meta.get_partition_extents(p):
             if e.target_type == LP_TARGET_TYPE_LINEAR and e.num_sectors > 0:
                 occupied.append((e.target_data, e.target_data + e.num_sectors))
+    if extra_used_ranges:
+        for start_s, end_s in extra_used_ranges:
+            if end_s > start_s:
+                occupied.append((start_s, end_s))
     occupied.sort()
 
     # Compute free gaps [start, end) inside super

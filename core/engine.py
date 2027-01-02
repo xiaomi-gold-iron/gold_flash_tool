@@ -777,17 +777,10 @@ class GoldEngine:
                 self.progress_callback(95, 100, "Reading GPT & Dynamic Partition Tables from UFS storage...")
             self.log("info", "Reading GPT & Dynamic Partition Tables from UFS storage...")
             partitions = self.refresh_partitions()
-            logical_count = sum(1 for p in partitions if p.is_logical)
-            gpt_count = len(partitions) - logical_count
             if not partitions:
                 self.log("warning", "GPT table empty or unreadable.")
-            elif logical_count:
-                self.log(
-                    "success",
-                    f"Successfully loaded {gpt_count} GPT + {logical_count} dynamic (super) partitions!",
-                )
             else:
-                self.log("success", f"Successfully loaded {gpt_count} GPT partitions!")
+                self.log("success", f"Successfully loaded {len(partitions)} partitions!")
 
             active_slot = self.device_info.active_slot or "a"
             self.log("info", f"Active boot slot: [{active_slot}]")
@@ -811,16 +804,18 @@ class GoldEngine:
     # Partition discovery (GPT + Android dynamic partitions inside `super`)
     # -----------------------------------------------------------------------
 
-    def _read_super_lp_metadata(
-        self, super_part: PartitionInfo, active_slot: str
-    ) -> Tuple[Optional[LpMetadata], bool]:
-        """Read and verify active LpMetadata from ``super``.
+    def _read_all_super_lp_metadata(
+        self, super_part: PartitionInfo
+    ) -> Tuple[Dict[int, LpMetadata], bool]:
+        """Read and verify all valid LpMetadata slots from ``super``.
 
-        Returns ``(metadata, slots_identical)`` where ``slots_identical`` is True
-        when slot 0 and slot 1 have identical raw blobs (e.g. clean stock flash).
+        Returns ``(slot_metas, slots_identical)`` where ``slot_metas`` maps
+        slot index (0, 1, ...) to its parsed ``LpMetadata``, and
+        ``slots_identical`` is True when multiple slots are present and all
+        have byte-identical raw blobs (e.g. fresh stock flash).
         """
         if not self.mtk or not self.mtk.daloader:
-            return None, False
+            return {}, False
         try:
             geom_len = LP_PARTITION_RESERVED_BYTES + LP_METADATA_GEOMETRY_SIZE * 2
             head = self.mtk.daloader.readflash(
@@ -831,19 +826,17 @@ class GoldEngine:
                 display=False,
             )
             if not head or len(head) < geom_len:
-                return None, False
+                return {}, False
 
             geometry = parse_geometry(bytes(head))
             if geometry is None:
-                return None, False
-
-            preferred_slot = 1 if active_slot == "b" and geometry.metadata_slot_count > 1 else 0
-            slot_order = [preferred_slot] + [s for s in (0, 1) if s != preferred_slot and s < geometry.metadata_slot_count]
+                return {}, False
 
             loaded_blobs: Dict[int, bytes] = {}
-            chosen_meta: Optional[LpMetadata] = None
+            slot_metas: Dict[int, LpMetadata] = {}
+            slot_count = max(1, min(geometry.metadata_slot_count, 4))
 
-            for slot in slot_order:
+            for slot in range(slot_count):
                 for offset in (geometry.primary_slot_offset(slot), geometry.backup_slot_offset(slot)):
                     raw = self.mtk.daloader.readflash(
                         addr=super_part.offset_bytes + offset,
@@ -858,19 +851,15 @@ class GoldEngine:
                     meta = parse_metadata_blob(blob, geometry, slot_index=slot)
                     if meta is not None:
                         loaded_blobs[slot] = blob
-                        if chosen_meta is None:
-                            chosen_meta = meta
+                        slot_metas[slot] = meta
                         break
 
-            slots_identical = (
-                0 in loaded_blobs
-                and 1 in loaded_blobs
-                and loaded_blobs[0] == loaded_blobs[1]
-            )
-            return chosen_meta, slots_identical
+            blob_values = list(loaded_blobs.values())
+            slots_identical = len(blob_values) > 1 and all(b == blob_values[0] for b in blob_values[1:])
+            return slot_metas, slots_identical
         except Exception as e:
             self.log("debug", f"Could not parse super dynamic partition metadata: {e}")
-            return None, False
+            return {}, False
 
     def _write_super_lp_metadata(
         self,
@@ -1029,18 +1018,42 @@ class GoldEngine:
             active_slot = self.detect_active_slot()
             self.device_info.active_slot = active_slot
 
-            # Parse Android dynamic logical partitions inside `super` (system, product, vendor, vendor_dlkm, etc.)
+            # Parse Android dynamic logical partitions across ALL `super` metadata slots
+            # so both _a and _b partitions (system, product, vendor, vendor_dlkm, etc.)
+            # are visible even after Virtual A/B OTA updates strip inactive entries.
             super_part = next((p for p in part_list if p.name.lower() == "super"), None)
             if super_part is not None:
-                lp_meta, _ = self._read_super_lp_metadata(super_part, active_slot)
-                if lp_meta is not None and lp_meta.partitions:
+                slot_metas, _ = self._read_all_super_lp_metadata(super_part)
+                if slot_metas:
                     existing_names = {p.name.lower() for p in part_list}
                     super_idx = part_list.index(super_part)
+                    active_slot_idx = 1 if active_slot == "b" else 0
+
+                    # Map partition name (lower) -> (slot_idx, lp_meta, lp_part)
+                    chosen_logical: Dict[str, Tuple[int, LpMetadata, object]] = {}
+                    for slot_idx in sorted(slot_metas.keys()):
+                        meta = slot_metas[slot_idx]
+                        for lp_part in meta.partitions:
+                            lname = lp_part.name.lower()
+                            if lname in existing_names or lname.endswith("-cow") or lname.endswith("_cow"):
+                                continue
+                            cur = chosen_logical.get(lname)
+                            if cur is None:
+                                chosen_logical[lname] = (slot_idx, meta, lp_part)
+                                continue
+                            cur_slot, cur_meta, cur_part = cur
+                            cur_size = cur_meta.get_partition_size(cur_part)
+                            new_size = meta.get_partition_size(lp_part)
+                            preferred_owner = 0 if lname.endswith("_a") else (1 if lname.endswith("_b") else active_slot_idx)
+                            if (new_size > 0 and cur_size == 0) or (
+                                slot_idx == preferred_owner and (new_size > 0 or cur_size == 0)
+                            ):
+                                chosen_logical[lname] = (slot_idx, meta, lp_part)
+
                     logical_entries: List[PartitionInfo] = []
-                    for lp_part in lp_meta.partitions:
-                        if lp_part.name.lower() in existing_names:
-                            continue
-                        exts = lp_meta.get_partition_extents(lp_part)
+                    logical_by_name: Dict[str, PartitionInfo] = {}
+                    for lname, (slot_idx, meta, lp_part) in chosen_logical.items():
+                        exts = meta.get_partition_extents(lp_part)
                         ext_tuples = [(e.target_type, e.offset_bytes, e.size_bytes) for e in exts]
                         total_size = sum(e.size_bytes for e in exts)
                         first_linear = next(
@@ -1048,26 +1061,76 @@ class GoldEngine:
                             0,
                         )
                         abs_offset = super_part.offset_bytes + first_linear if total_size > 0 else super_part.offset_bytes
-                        group_name = lp_meta.get_group_name(lp_part)
-                        logical_entries.append(
-                            PartitionInfo(
-                                index=0,
-                                name=lp_part.name,
-                                start_sector=abs_offset // pagesize,
-                                num_sectors=total_size // pagesize,
-                                offset_bytes=abs_offset,
-                                size_bytes=total_size,
-                                unique_guid=f"SUPER ({group_name})",
-                                type_guid="ANDROID_DYNAMIC",
-                                is_active_slot=lp_part.name.lower().endswith(f"_{active_slot}"),
-                                is_logical=True,
-                                logical_group=group_name,
-                                logical_extents=ext_tuples,
-                                super_offset_bytes=super_part.offset_bytes,
-                            )
+                        group_name = meta.get_group_name(lp_part)
+                        entry = PartitionInfo(
+                            index=0,
+                            name=lp_part.name,
+                            start_sector=abs_offset // pagesize,
+                            num_sectors=total_size // pagesize,
+                            offset_bytes=abs_offset,
+                            size_bytes=total_size,
+                            unique_guid=f"SUPER ({group_name})",
+                            type_guid="ANDROID_DYNAMIC",
+                            is_active_slot=lname.endswith(f"_{active_slot}"),
+                            is_logical=True,
+                            logical_group=group_name,
+                            logical_extents=ext_tuples,
+                            super_offset_bytes=super_part.offset_bytes,
+                            lp_slot_index=slot_idx,
                         )
-                        existing_names.add(lp_part.name.lower())
-                    # Insert right after `super` so logical partitions stay grouped logically
+                        logical_by_name[lname] = entry
+
+                    # Synthesize any missing _a / _b Virtual A/B counterpart so both slots are flashable
+                    for lname, entry in list(logical_by_name.items()):
+                        if lname.endswith("_a"):
+                            peer_name = entry.name[:-2] + "_b"
+                            peer_slot_idx = 1 if 1 in slot_metas else next(iter(slot_metas.keys()))
+                            peer_group = (
+                                entry.logical_group[:-2] + "_b"
+                                if entry.logical_group.endswith("_a")
+                                else entry.logical_group
+                            )
+                        elif lname.endswith("_b"):
+                            peer_name = entry.name[:-2] + "_a"
+                            peer_slot_idx = 0 if 0 in slot_metas else next(iter(slot_metas.keys()))
+                            peer_group = (
+                                entry.logical_group[:-2] + "_a"
+                                if entry.logical_group.endswith("_b")
+                                else entry.logical_group
+                            )
+                        else:
+                            continue
+
+                        peer_low = peer_name.lower()
+                        if peer_low in existing_names or peer_low in logical_by_name:
+                            continue
+                        logical_by_name[peer_low] = PartitionInfo(
+                            index=0,
+                            name=peer_name,
+                            start_sector=super_part.offset_bytes // pagesize,
+                            num_sectors=0,
+                            offset_bytes=super_part.offset_bytes,
+                            size_bytes=0,
+                            unique_guid=f"SUPER ({peer_group})",
+                            type_guid="ANDROID_DYNAMIC",
+                            is_active_slot=peer_low.endswith(f"_{active_slot}"),
+                            is_logical=True,
+                            logical_group=peer_group,
+                            logical_extents=[],
+                            super_offset_bytes=super_part.offset_bytes,
+                            lp_slot_index=peer_slot_idx,
+                        )
+
+                    def _logical_sort_key(item: PartitionInfo):
+                        n = item.name.lower()
+                        if n.endswith("_a"):
+                            return (n[:-2], 0)
+                        if n.endswith("_b"):
+                            return (n[:-2], 1)
+                        return (n, 2)
+
+                    logical_entries = sorted(logical_by_name.values(), key=_logical_sort_key)
+                    # Insert right after `super` so logical partitions stay grouped cleanly
                     for offset_i, lp_entry in enumerate(logical_entries, start=1):
                         part_list.insert(super_idx + offset_i, lp_entry)
 
@@ -1388,10 +1451,36 @@ class GoldEngine:
             return False
 
         active_slot = self.device_info.active_slot or "a"
-        lp_meta, slots_identical = self._read_super_lp_metadata(super_part, active_slot)
-        if lp_meta is None:
+        slot_metas, slots_identical = self._read_all_super_lp_metadata(super_part)
+        if not slot_metas:
             self.log("error", "Could not read Android dynamic partition metadata from 'super'.")
             return False
+
+        pname_low = target_part.name.lower()
+        target_slot_idx = target_part.lp_slot_index
+        if target_slot_idx not in slot_metas:
+            if pname_low.endswith("_a") and 0 in slot_metas:
+                target_slot_idx = 0
+            elif pname_low.endswith("_b") and 1 in slot_metas:
+                target_slot_idx = 1
+            else:
+                pref = 1 if active_slot == "b" and 1 in slot_metas else 0
+                target_slot_idx = pref if pref in slot_metas else next(iter(slot_metas.keys()))
+
+        lp_meta = slot_metas[target_slot_idx]
+
+        # Protect live extents owned by other metadata slots from being overwritten on resize
+        extra_used_ranges: List[Tuple[int, int]] = []
+        if not slots_identical:
+            for s_idx, other_meta in slot_metas.items():
+                if s_idx == target_slot_idx:
+                    continue
+                for p in other_meta.partitions:
+                    if p.name.lower() == pname_low:
+                        continue
+                    for e in other_meta.get_partition_extents(p):
+                        if e.target_type == LP_TARGET_TYPE_LINEAR and e.num_sectors > 0:
+                            extra_used_ranges.append((e.target_data, e.target_data + e.num_sectors))
 
         sparse_info = parse_sparse_header(in_filepath)
         required_size = sparse_info.unpacked_size if sparse_info else os.path.getsize(in_filepath)
@@ -1399,7 +1488,13 @@ class GoldEngine:
             self.log("error", f"Image file is empty: {in_filepath}")
             return False
 
-        lp_part, meta_changed = resize_logical_partition(lp_meta, target_part.name, required_size)
+        lp_part, meta_changed = resize_logical_partition(
+            lp_meta,
+            target_part.name,
+            required_size,
+            extra_used_ranges=extra_used_ranges,
+            group_name=target_part.logical_group,
+        )
         new_extents = [
             (e.target_type, e.offset_bytes, e.size_bytes)
             for e in lp_meta.get_partition_extents(lp_part)
@@ -1472,11 +1567,7 @@ class GoldEngine:
                             self.progress_callback(pos, required_size, f"Flashing [{target_part.name}] • {pct}%")
 
         if meta_changed:
-            slots_to_update = [lp_meta.slot_index]
-            if slots_identical:
-                other = 1 - lp_meta.slot_index
-                if 0 <= other < lp_meta.geometry.metadata_slot_count:
-                    slots_to_update.append(other)
+            slots_to_update = sorted(slot_metas.keys()) if slots_identical else [lp_meta.slot_index]
             self.log("info", f"Updating super LpMetadata slot(s) {slots_to_update}...")
             if not self._write_super_lp_metadata(super_part, lp_meta, slots_to_update):
                 return False

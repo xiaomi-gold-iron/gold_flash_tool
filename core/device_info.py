@@ -16,6 +16,7 @@ class PartitionInfo:
     logical_group: str = ""
     logical_extents: List[Tuple[int, int, int]] = field(default_factory=list)
     super_offset_bytes: int = 0
+    lp_slot_index: int = -1
 
     @property
     def human_size(self) -> str:
