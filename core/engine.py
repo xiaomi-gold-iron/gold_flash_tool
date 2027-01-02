@@ -334,18 +334,26 @@ class GoldEngine:
             drain = getattr(cdc, "drain", None)
             if callable(drain):
                 drain(limit=0.15)
-            elif hasattr(cdc, "usbread"):
-                try:
-                    cdc.usbread(0x400, maxtimeout=30)
-                except Exception:
-                    pass
         except Exception:
             pass
 
-    def _attach_active_da(self, da_path: str) -> bool:
+    def _probe_da_link(self, timeout_ms: int = 250) -> bool:
+        """Probe whether an active Stage 2 XFlash DA is already running without mutating config."""
+        try:
+            from mtkclient.Library.DA.xflash.xflash_lib import DAXFlash
+            self._drain_open_port()
+            probe = DAXFlash(self.mtk, self.mtk.daloader.daconfig, self.mtk._DAloader__logger.level if hasattr(self.mtk, "_DAloader__logger") else logging.INFO)
+            return bool(probe.probe_active_da(timeout_ms=timeout_ms))
+        except Exception as e:
+            self.log("debug", f"Active DA probe did not match: {e}")
+            return False
+
+    def _attach_active_da(self, da_path: str, skip_probe: bool = False) -> bool:
         """Attempt to attach directly to an already-running Stage 2 XFlash DA."""
         try:
-            self._drain_open_port()
+            if not skip_probe and not self._probe_da_link(timeout_ms=400):
+                return False
+
             self.mtk.config.init_hwcode(SUPPORTED_HW_CODE)
             self.mtk.config.hw_sub_code = SUPPORTED_HW_SUB_CODE
             self.mtk.config.hwver = 0xCA00
@@ -357,10 +365,7 @@ class GoldEngine:
             self.mtk.daloader.set_da()
 
             daxflash = getattr(self.mtk.daloader.da, "daxflash", self.mtk.daloader.da)
-            if not daxflash or not hasattr(daxflash, "probe_active_da"):
-                return False
-
-            if not daxflash.probe_active_da(timeout_ms=600):
+            if not daxflash:
                 return False
 
             self.log("info", "Active Download-Agent (DA2) detected — resuming session...")
@@ -379,7 +384,7 @@ class GoldEngine:
             self.mtk.reinited = True
             return True
         except Exception as e:
-            self.log("debug", f"Active DA probe did not match: {e}")
+            self.log("debug", f"Active DA attach failed: {e}")
             return False
 
     def _populate_storage_info(self):
@@ -424,8 +429,8 @@ class GoldEngine:
 
         da_path = self.get_effective_da_path()
         pl_path = self.get_effective_preloader_path()
-        da_source = "Custom" if self.custom_da_path else "Built-in"
-        pl_source = "Custom" if self.custom_preloader_path else "Built-in"
+        da_label = f"{os.path.basename(da_path)} (Custom)" if self.custom_da_path else os.path.basename(da_path)
+        pl_label = f"{os.path.basename(pl_path)} (Custom)" if self.custom_preloader_path else os.path.basename(pl_path)
 
         if is_reconnect:
             self.log("info", "Waiting for device to reconnect in PreLoader / DA mode...")
@@ -433,9 +438,9 @@ class GoldEngine:
                 self.progress_callback(0, 100, "Waiting for device to reconnect...")
         else:
             self.log("info", "Starting device connection...")
-            self.log("info", "Target: Xiaomi Redmi Note 13 5G / 13R Pro / Poco X6 Neo (gold / iron • Dimensity 6080)")
-            self.log("info", f"DA file: {os.path.basename(da_path)} ({da_source})")
-            self.log("info", f"Preloader file: {os.path.basename(pl_path)} ({pl_source})")
+            self.log("info", "Target: Xiaomi Redmi Note 13 5G / 13R Pro / Poco X6 Neo (gold / iron)")
+            self.log("info", f"DA file: {da_label}")
+            self.log("info", f"Preloader file: {pl_label}")
             if sys.platform.startswith("win32"):
                 self.log("info", f"Connection: {CONNECTION_MODES[self.connection_mode]}")
             self.log("info", "Waiting for MediaTek PreLoader / BROM USB port...")
@@ -494,7 +499,15 @@ class GoldEngine:
                                     connected_device = True
                                     attached_live_da = True
                                     break
+                            elif pid not in self.mtk.port.BROM_PIDS and self._probe_da_link(timeout_ms=250):
+                                if self.progress_callback:
+                                    self.progress_callback(50, 100, "Active DA session detected! Resuming...")
+                                if self._attach_active_da(da_path, skip_probe=True):
+                                    connected_device = True
+                                    attached_live_da = True
+                                    break
 
+                            self._drain_open_port()
                             if self.progress_callback:
                                 self.progress_callback(20, 100, "MediaTek USB port detected! Running handshake...")
 
@@ -519,14 +532,6 @@ class GoldEngine:
                                 if self.progress_callback:
                                     self.progress_callback(30, 100, "Handshake accepted! Reading SoC info...")
                                 break
-
-                            # If PreLoader handshake didn't respond but link is still present,
-                            # the phone may already be sitting in DA2 from a prior session/replug.
-                            if self.mtk.port.is_link_present():
-                                if self._attach_active_da(da_path):
-                                    connected_device = True
-                                    attached_live_da = True
-                                    break
 
                             self.log("warning", "Handshake timed out; waiting for USB port...")
                             if sys.platform.startswith("win32") or sys.platform.startswith("darwin"):

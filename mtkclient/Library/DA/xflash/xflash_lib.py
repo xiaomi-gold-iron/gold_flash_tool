@@ -618,15 +618,23 @@ class DAXFlash(metaclass=LogBase):
                 return "PMT"
         return 0
 
-    def probe_active_da(self, timeout_ms: int = 800) -> bool:
+    def probe_active_da(self, timeout_ms: int = 250) -> bool:
         """Return True if an already-running Stage 2 XFlash DA responds on the open link."""
+        cdc = getattr(self.mtk.port, "cdc", None)
+        is_serial = bool(getattr(cdc, "is_serial", False))
+        # On UsbClass, `maxtimeout` is a retry count of `cdc.timeout` (ms), not ms.
+        rd_maxtimeout = int(timeout_ms) if is_serial else 0
+        old_usb_timeout = getattr(cdc, "timeout", None)
         try:
+            if not is_serial and cdc is not None and old_usb_timeout is not None:
+                cdc.timeout = max(80, int(timeout_ms))
+
             if not self.xsend(self.cmd.DEVICE_CTRL):
                 return False
-            hdr = self.read_header(maxtimeout=timeout_ms)
+            hdr = self.read_header(maxtimeout=rd_maxtimeout)
             if hdr is None or hdr[0] != self.cmd.MAGIC:
                 return False
-            st_raw = self.usbread(hdr[1], maxtimeout=timeout_ms)
+            st_raw = self.usbread(hdr[1], maxtimeout=rd_maxtimeout)
             if len(st_raw) < hdr[1]:
                 return False
             st = unpack("<H", st_raw)[0] if hdr[1] == 2 else (unpack("<I", st_raw)[0] if hdr[1] == 4 else -1)
@@ -635,33 +643,36 @@ class DAXFlash(metaclass=LogBase):
 
             if not self.xsend(self.cmd.GET_PACKET_LENGTH):
                 return False
-            hdr = self.read_header(maxtimeout=timeout_ms)
+            hdr = self.read_header(maxtimeout=rd_maxtimeout)
             if hdr is None or hdr[0] != self.cmd.MAGIC:
                 return False
-            st_raw = self.usbread(hdr[1], maxtimeout=timeout_ms)
+            st_raw = self.usbread(hdr[1], maxtimeout=rd_maxtimeout)
             if len(st_raw) < hdr[1]:
                 return False
             st = unpack("<H", st_raw)[0] if hdr[1] == 2 else (unpack("<I", st_raw)[0] if hdr[1] == 4 else -1)
             if st not in (0, 0xFEEEEEEF, 0xC0070004):
                 return False
 
-            hdr = self.read_header(maxtimeout=timeout_ms)
+            hdr = self.read_header(maxtimeout=rd_maxtimeout)
             if hdr is None or hdr[0] != self.cmd.MAGIC or hdr[1] < 4:
                 return False
-            resp = self.usbread(hdr[1], maxtimeout=timeout_ms)
+            resp = self.usbread(hdr[1], maxtimeout=rd_maxtimeout)
             if len(resp) < 4:
                 return False
             # Consume trailing status
-            hdr = self.read_header(maxtimeout=timeout_ms)
+            hdr = self.read_header(maxtimeout=rd_maxtimeout)
             if hdr is None or hdr[0] != self.cmd.MAGIC:
                 return False
-            st_raw = self.usbread(hdr[1], maxtimeout=timeout_ms)
+            st_raw = self.usbread(hdr[1], maxtimeout=rd_maxtimeout)
             if len(st_raw) < hdr[1]:
                 return False
             st = unpack("<H", st_raw)[0] if hdr[1] == 2 else (unpack("<I", st_raw)[0] if hdr[1] == 4 else -1)
             return st in (0, 0xC0010001, 0xFEEEEEEF, 0xC0070004)
         except Exception:
             return False
+        finally:
+            if not is_serial and cdc is not None and old_usb_timeout is not None:
+                cdc.timeout = old_usb_timeout
 
     def get_packet_length(self):
         resp = self.send_devctrl(self.cmd.GET_PACKET_LENGTH)

@@ -9,8 +9,8 @@ from PySide6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView, QCheckBox,
     QDialog, QApplication, QScrollArea, QStyle, QSizePolicy, QComboBox, QMenu
 )
-from PySide6.QtCore import Qt, QThread, QTimer, QPoint, Signal, Slot, QSignalBlocker, QSettings
-from PySide6.QtGui import QIcon, QColor, QKeySequence, QShortcut, QPixmap
+from PySide6.QtCore import Qt, QThread, QTimer, QPoint, QPointF, QRectF, QSize, Signal, Slot, QSignalBlocker, QSettings
+from PySide6.QtGui import QIcon, QColor, QKeySequence, QShortcut, QPixmap, QPainter, QPen, QPolygonF
 
 from core.engine import GoldEngine, CONNECTION_MODES
 from core.device_info import PartitionInfo, DeviceInfo, format_size
@@ -249,17 +249,20 @@ class MainWindow(QMainWindow):
         self.btn_check_updates.clicked.connect(self._check_for_updates)
         header_layout.addWidget(self.btn_check_updates)
 
-        self.btn_quick_reboot = QPushButton("Reboot ▾")
+        self.status_badge = StatusBadge()
+        header_layout.addWidget(self.status_badge)
+
+        self.btn_quick_reboot = QPushButton()
         self.btn_quick_reboot.setObjectName("QuickRebootButton")
         self.btn_quick_reboot.setAccessibleName("Quick reboot menu")
-        self.btn_quick_reboot.setToolTip("Quickly reboot connected phone to System or Fastboot")
+        self.btn_quick_reboot.setToolTip("Reboot device (System / Fastboot)")
         self.btn_quick_reboot.setCursor(Qt.PointingHandCursor)
+        self.btn_quick_reboot.setFixedSize(28, 28)
+        self.btn_quick_reboot.setIconSize(QSize(15, 15))
+        self.btn_quick_reboot.setIcon(self._make_reboot_icon())
         self.btn_quick_reboot.setEnabled(False)
         self.btn_quick_reboot.clicked.connect(self._show_quick_reboot_menu)
         header_layout.addWidget(self.btn_quick_reboot)
-
-        self.status_badge = StatusBadge()
-        header_layout.addWidget(self.status_badge)
 
         main_layout.addWidget(header_frame)
 
@@ -1091,6 +1094,32 @@ class MainWindow(QMainWindow):
             self.lbl_active_slot.setEnabled(False)
             self.btn_flash_firmware.setEnabled(False)
         self._update_firmware_summary()
+
+    @staticmethod
+    def _make_reboot_icon() -> QIcon:
+        """Render a crisp 2x circular reboot icon with normal and disabled states."""
+        icon = QIcon()
+        for mode, hex_color in ((QIcon.Normal, "#F2F2F2"), (QIcon.Disabled, "#5A5A5A")):
+            pm = QPixmap(32, 32)
+            pm.setDevicePixelRatio(2.0)
+            pm.fill(Qt.transparent)
+            painter = QPainter(pm)
+            painter.setRenderHint(QPainter.Antialiasing)
+            color = QColor(hex_color)
+            pen = QPen(color, 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+            painter.setPen(pen)
+            painter.drawArc(QRectF(3.0, 3.0, 10.0, 10.0), 45 * 16, 285 * 16)
+            painter.setBrush(color)
+            painter.setPen(Qt.NoPen)
+            arrow = QPolygonF([
+                QPointF(13.2, 2.2),
+                QPointF(13.4, 6.2),
+                QPointF(9.4, 5.7),
+            ])
+            painter.drawPolygon(arrow)
+            painter.end()
+            icon.addPixmap(pm, mode)
+        return icon
 
     def _show_quick_reboot_menu(self):
         if not self.engine.is_connected or (self.worker is not None and self.worker.isRunning()):

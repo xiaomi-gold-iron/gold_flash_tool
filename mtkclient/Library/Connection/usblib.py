@@ -629,20 +629,10 @@ class UsbClass(DeviceClass):
             try:
                 if reset and not (sys.platform.startswith('win32') or sys.platform.startswith('darwin')):
                     self.device.reset()
-                if not sys.platform.startswith('win32'):
-                    try:
-                        if not self.device.is_kernel_driver_active(self.interface):
-                            self.device.attach_kernel_driver(0)
-                    except Exception:
-                        pass
-            except Exception as err:
-                self.debug(str(err))
-            if reset and not (sys.platform.startswith('win32') or sys.platform.startswith('darwin')):
-                try:
                     if not self.device.is_kernel_driver_active(0):
                         self.device.attach_kernel_driver(0)
-                except Exception:
-                    pass
+            except Exception as err:
+                self.debug(str(err))
             try:
                 usb.util.dispose_resources(self.device)
             except Exception:
@@ -654,6 +644,33 @@ class UsbClass(DeviceClass):
             if reset and not (sys.platform.startswith('win32') or sys.platform.startswith('darwin')):
                 time.sleep(1.0)
             self.connected = False
+
+    def drain(self, limit=0.15):
+        """Discard any pending IN packets or buffered RX bytes without blocking."""
+        self.rxleft = bytearray()
+        while not self.queue.empty():
+            try:
+                self.queue.get_nowait()
+            except Exception:
+                break
+        if not self.connected or self.EP_IN is None:
+            return
+        maxinsize = max(64, int(getattr(self.EP_IN, "wMaxPacketSize", 64) or 64))
+        deadline = time.monotonic() + limit
+        while time.monotonic() < deadline:
+            try:
+                data = self.EP_IN.read(maxinsize, timeout=20)
+                if not data:
+                    break
+            except usb.core.USBError as err:
+                err_low = str(getattr(err, "strerror", None) or err).lower()
+                if "timed out" in err_low:
+                    break
+                if "no such device" in err_low or "entity not found" in err_low:
+                    self.connected = False
+                break
+            except Exception:
+                break
 
     def write(self, command, pktsize=None):
         if pktsize is None:

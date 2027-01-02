@@ -469,7 +469,7 @@ class WinSerialClass(SerialClass):
         """Return exactly resplen bytes, or b"" when they do not arrive."""
         if resplen is None:
             return self.read()
-        wait = self.DEFAULT_WAIT if maxtimeout is None else max(1.0, maxtimeout / 1000)
+        wait = self.DEFAULT_WAIT if maxtimeout is None else max(0.1, maxtimeout / 1000)
         res = self._receive(resplen, wait)
         return res if len(res) == resplen else b""
 

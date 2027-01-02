@@ -181,10 +181,8 @@ QPushButton#QuickRebootButton {{
     background-color: {M3_PALETTE["surface_high"]};
     color: {M3_PALETTE["text_primary"]};
     border: 1px solid {M3_PALETTE["outline_light"]};
-    border-radius: 12px;
-    padding: 4px 12px;
-    font-weight: 700;
-    font-size: 11px;
+    border-radius: 14px;
+    padding: 0px;
 }}
 
 QPushButton#QuickRebootButton:hover {{

@@ -197,7 +197,7 @@ class Port(metaclass=LogBase):
                     if not ep_out(bytes([byte])):
                         raise ValueError("Write failed")
                     echo = bytes(ep_in(1, timeout=300))
-                    if idx == 0 and echo == b"\xa0":
+                    if idx == 0 and echo and (echo == b"\xa0" or echo.endswith(b"\xa0")):
                         try:
                             ep_in(None, timeout=20)
                         except Exception:
@@ -235,14 +235,15 @@ class Port(metaclass=LogBase):
         """
         got = b""
         for _ in range(retries):
+            self.cdc.drain(limit=0.05)
             if self.cdc.pid not in self.BROM_PIDS and not self.cdc.write(b"\xa0"):
                 return False
-            self.cdc.drain()
+            self.cdc.drain(limit=0.05)
             for idx, byte in enumerate(b"\xa0\x0a\x50\x05"):
                 if not self.cdc.write(bytes([byte])):
                     return False
                 got = self.cdc.read(1, timeout=100)
-                if got == b"\xa0":
+                if idx == 0 and got and (got == b"\xa0" or got.endswith(b"\xa0")):
                     # Commands are echoed unchanged, so the handshake is already done.
                     self.cdc.drain()
                     self.info("Device detected :)")
@@ -252,6 +253,13 @@ class Port(metaclass=LogBase):
             else:
                 self.info("Device detected :)")
                 return True
+            # Already-handshaked PreLoader in command loop responds to GET_HW_CODE (0xFD).
+            if getattr(self.cdc, "pid", None) not in self.BROM_PIDS and self.cdc.write(b"\xfd"):
+                probe = self.cdc.read(5, timeout=100)
+                if probe and probe.startswith(b"\xfd"):
+                    self.cdc.drain(limit=0.05)
+                    self.info("Device detected :)")
+                    return True
             if not self.cdc.connected:
                 return False
         self.warning(f"Serial handshake failed after retries (last answer: {got.hex() or 'none'})")
@@ -338,7 +346,7 @@ class Port(metaclass=LogBase):
                         raise ValueError("Write failed")
 
                     echo = bytes(ep_in(maxinsize, timeout=400))
-                    if idx == 0 and echo == b"\xa0":
+                    if idx == 0 and echo and (echo == b"\xa0" or echo.endswith(b"\xa0")):
                         try:
                             ep_in(maxinsize, timeout=20)
                         except Exception:
@@ -349,6 +357,20 @@ class Port(metaclass=LogBase):
                     if idx == 0 and len(echo) > 1 and echo.endswith(bytes([expected])):
                         echo = echo[-1:]
                     if len(echo) != 1 or echo[0] != expected:
+                        # Already-handshaked PreLoader in command loop responds to GET_HW_CODE (0xFD).
+                        if idx == 0 and getattr(self.cdc, "pid", None) not in brom_pids:
+                            try:
+                                if ep_out(b"\xfd", timeout=150) == 1:
+                                    probe = bytes(ep_in(maxinsize, timeout=150))
+                                    if probe and b"\xfd" in probe:
+                                        try:
+                                            ep_in(maxinsize, timeout=20)
+                                        except Exception:
+                                            pass
+                                        self.info("Device detected :)")
+                                        return True
+                            except Exception:
+                                pass
                         raise ValueError(f"Echo mismatch: got {echo!r}, expected {expected:02x}")
 
                     received += echo
