@@ -177,6 +177,27 @@ QPushButton:disabled {{
     border-color: {M3_PALETTE["outline"]};
 }}
 
+QPushButton#QuickRebootButton {{
+    background-color: {M3_PALETTE["surface_high"]};
+    color: {M3_PALETTE["text_primary"]};
+    border: 1px solid {M3_PALETTE["outline_light"]};
+    border-radius: 12px;
+    padding: 4px 12px;
+    font-weight: 700;
+    font-size: 11px;
+}}
+
+QPushButton#QuickRebootButton:hover {{
+    background-color: {M3_PALETTE["surface_highest"]};
+    border-color: {M3_PALETTE["primary"]};
+}}
+
+QPushButton#QuickRebootButton:disabled {{
+    background-color: #121212;
+    color: {M3_PALETTE["text_tertiary"]};
+    border-color: {M3_PALETTE["outline"]};
+}}
+
 /* Primary action */
 QPushButton.PrimaryButton {{
     background-color: {M3_PALETTE["primary"]};

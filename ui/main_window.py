@@ -1,23 +1,22 @@
+import json
 import os
 import sys
-import time
-import json
-from typing import List, Dict, Optional, Any
+from typing import Dict, List, Optional
 
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QListWidget, QStackedWidget, QFileDialog, QMessageBox, QProgressBar, QFrame, QLineEdit,
     QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView, QCheckBox,
-    QDialog, QApplication, QScrollArea, QStyle, QSizePolicy, QComboBox
+    QDialog, QApplication, QScrollArea, QStyle, QSizePolicy, QComboBox, QMenu
 )
-from PySide6.QtCore import Qt, QThread, Signal, Slot, QSignalBlocker, QSettings
+from PySide6.QtCore import Qt, QThread, QTimer, QPoint, Signal, Slot, QSignalBlocker, QSettings
 from PySide6.QtGui import QIcon, QColor, QKeySequence, QShortcut, QPixmap
 
 from core.engine import GoldEngine, CONNECTION_MODES
 from core.device_info import PartitionInfo, DeviceInfo, format_size
 from core.paths import get_asset_path
 from core.version import APP_VERSION
-from core.scatter_parser import parse_scatter_file, ScatterInfo, ScatterPartition
+from core.scatter_parser import parse_scatter_file, ScatterInfo
 from core.updater import get_update_paths, apply_and_relaunch
 from ui.material3_theme import MATERIAL3_STYLE, M3_PALETTE
 from ui.widgets import StatusBadge, M3Card, InfoRow, ActionCard, LogTerminal, SelectionHeader, monochrome_icon, monochrome_pixmap
@@ -26,10 +25,41 @@ from ui.partition_table import PartitionTableWidget
 from ui.update_dialogs import UpdateCheckThread, UpdateAvailableDialog, UpdateDownloadDialog
 
 CRITICAL_PARTITIONS = {
-    "preloader", "nvram", "nvdata", "protect1", "protect2",
-    "proinfo", "persist", "sec1", "seccfg", "boot", "boot_a", "boot_b",
-    "vbmeta", "vbmeta_a", "vbmeta_b"
+    "preloader", "preloader_a", "preloader_b",
+    "nvram", "nvdata", "protect1", "protect2",
+    "proinfo", "persist", "sec1", "seccfg",
+    "boot", "boot_a", "boot_b",
+    "vbmeta", "vbmeta_a", "vbmeta_b",
 }
+
+SLOT_CHECKBOX_STYLE = """
+    QCheckBox {
+        color: #F2F2F2;
+        font-weight: 600;
+        font-size: 13px;
+        spacing: 8px;
+    }
+    QCheckBox:hover {
+        color: #FFFFFF;
+    }
+"""
+
+
+class LinkProbeThread(QThread):
+    result_signal = Signal(bool)
+
+    def __init__(self, engine: GoldEngine):
+        super().__init__()
+        self.engine = engine
+
+    def run(self):
+        alive = False
+        try:
+            alive = self.engine.is_link_present()
+        except Exception:
+            alive = False
+        self.result_signal.emit(alive)
+
 
 class WorkerThread(QThread):
     log_signal = Signal(str, str)
@@ -48,8 +78,12 @@ class WorkerThread(QThread):
 
         try:
             if self.task_type == "connect":
-                res = self.engine.connect()
+                res = self.engine.connect(is_reconnect=False)
                 self.finished_signal.emit(res, "connect", self.engine.device_info)
+
+            elif self.task_type == "reconnect":
+                res = self.engine.connect(is_reconnect=True)
+                self.finished_signal.emit(res, "reconnect", self.engine.device_info)
 
             elif self.task_type == "read_partitions":
                 parts: List[PartitionInfo] = self.kwargs.get("partitions", [])
@@ -57,10 +91,10 @@ class WorkerThread(QThread):
                 success = True
                 for p in parts:
                     if self.engine._cancel_requested:
+                        success = False
                         break
                     out_path = os.path.join(out_dir, f"{p.name}.img")
-                    ok = self.engine.read_partition(p.name, out_path)
-                    if not ok:
+                    if not self.engine.read_partition(p.name, out_path):
                         success = False
                 self.finished_signal.emit(success, "read_partitions", out_dir)
 
@@ -84,11 +118,10 @@ class WorkerThread(QThread):
                     self.engine._current_partition_name = p_name
                     self.engine._current_partition_index = idx
                     self.engine._total_partitions = tot_p
-                    res = self.engine.write_partition(p_name, f_path)
-                    if not res:
+                    if not self.engine.write_partition(p_name, f_path, batch_mode=(tot_p > 1)):
                         success = False
                         break
-                names_done = ", ".join([t["part_name"] for t in tasks])
+                names_done = ", ".join(t["part_name"] for t in tasks)
                 self.finished_signal.emit(success, "write_partition", names_done)
 
             elif self.task_type == "flash_firmware":
@@ -109,8 +142,7 @@ class WorkerThread(QThread):
                     self.engine._current_partition_name = p_name
                     self.engine._current_partition_index = idx
                     self.engine._total_partitions = tot_p
-                    res = self.engine.erase_partition(p_name)
-                    if not res:
+                    if not self.engine.erase_partition(p_name, batch_mode=(tot_p > 1)):
                         success = False
                         break
                 self.finished_signal.emit(success, "erase_partition", ", ".join(part_names))
@@ -162,6 +194,8 @@ class MainWindow(QMainWindow):
         self.engine = GoldEngine()
         self.settings = QSettings("AyusChatterjee", "gold_flash_tool")
         self.worker: Optional[WorkerThread] = None
+        self._link_probe: Optional[LinkProbeThread] = None
+        self._auto_reconnect_enabled: bool = False
         self.update_thread: Optional[UpdateCheckThread] = None
         self.update_download_dialog: Optional[UpdateDownloadDialog] = None
         self._update_staging_path: str = ""
@@ -170,6 +204,10 @@ class MainWindow(QMainWindow):
         self.scatter_info: Optional[ScatterInfo] = None
 
         self._init_ui()
+
+        self._link_timer = QTimer(self)
+        self._link_timer.setInterval(1200)
+        self._link_timer.timeout.connect(self._poll_device_link)
 
         self.log_terminal.append_log("info", "Welcome to Gold Flash Tool!")
 
@@ -210,6 +248,15 @@ class MainWindow(QMainWindow):
         self.btn_check_updates.setCursor(Qt.PointingHandCursor)
         self.btn_check_updates.clicked.connect(self._check_for_updates)
         header_layout.addWidget(self.btn_check_updates)
+
+        self.btn_quick_reboot = QPushButton("Reboot ▾")
+        self.btn_quick_reboot.setObjectName("QuickRebootButton")
+        self.btn_quick_reboot.setAccessibleName("Quick reboot menu")
+        self.btn_quick_reboot.setToolTip("Quickly reboot connected phone to System or Fastboot")
+        self.btn_quick_reboot.setCursor(Qt.PointingHandCursor)
+        self.btn_quick_reboot.setEnabled(False)
+        self.btn_quick_reboot.clicked.connect(self._show_quick_reboot_menu)
+        header_layout.addWidget(self.btn_quick_reboot)
 
         self.status_badge = StatusBadge()
         header_layout.addWidget(self.status_badge)
@@ -760,33 +807,13 @@ class MainWindow(QMainWindow):
 
         self.chk_flash_both_slots = QCheckBox("Flash both slots")
         self.chk_flash_both_slots.setToolTip("Flashes selected images into both slot A and slot B simultaneously")
-        self.chk_flash_both_slots.setStyleSheet(f"""
-            QCheckBox {{
-                color: #F2F2F2;
-                font-weight: 600;
-                font-size: 13px;
-                spacing: 8px;
-            }}
-            QCheckBox:hover {{
-                color: #FFFFFF;
-            }}
-        """)
+        self.chk_flash_both_slots.setStyleSheet(SLOT_CHECKBOX_STYLE)
         self.chk_flash_both_slots.toggled.connect(self._on_flash_both_slots_toggled)
         action_bar.addWidget(self.chk_flash_both_slots)
 
         self.chk_invert_slot = QCheckBox("Invert slot")
         self.chk_invert_slot.setToolTip("Switches target partition slots to slot _b (e.g. boot_a -> boot_b)")
-        self.chk_invert_slot.setStyleSheet(f"""
-            QCheckBox {{
-                color: #F2F2F2;
-                font-weight: 600;
-                font-size: 13px;
-                spacing: 8px;
-            }}
-            QCheckBox:hover {{
-                color: #FFFFFF;
-            }}
-        """)
+        self.chk_invert_slot.setStyleSheet(SLOT_CHECKBOX_STYLE)
         self.chk_invert_slot.toggled.connect(self._on_invert_slot_toggled)
         action_bar.addWidget(self.chk_invert_slot)
 
@@ -1037,9 +1064,11 @@ class MainWindow(QMainWindow):
             else "Connect a phone to choose where it boots."
         )
         self._set_custom_loader_controls_enabled(not is_connected and not worker_busy)
+        self.btn_quick_reboot.setEnabled(is_connected and not worker_busy)
         if is_connected:
             self.btn_connect.setEnabled(False)
             self.btn_connect.setText("Phone connected")
+            self.btn_abort.setText("Disconnect phone")
             self.btn_abort.setEnabled(True)
             self.reboot_actions.setEnabled(not worker_busy)
             self.app_sub.setText(f"Redmi Note 13 5G / 13R Pro / POCO X6 Neo ({chip_name})")
@@ -1050,16 +1079,137 @@ class MainWindow(QMainWindow):
             if self.scatter_info and len(self.scatter_info.downloadable_partitions) > 0:
                 self.btn_flash_firmware.setEnabled(not worker_busy)
         else:
-            self.btn_connect.setEnabled(True)
+            self.btn_connect.setEnabled(not worker_busy)
             self.btn_connect.setText("Connect phone")
-            self.btn_abort.setEnabled(False)
+            self.btn_abort.setText("Disconnect phone")
+            self.btn_abort.setEnabled(worker_busy)
             self.reboot_actions.setEnabled(False)
             self.app_sub.setText("Redmi Note 13 5G / 13R Pro / POCO X6 Neo")
-            self.status_badge.set_idle("IDLE")
+            if not worker_busy:
+                self.status_badge.set_idle("IDLE")
             self.lbl_active_slot.setText("—")
             self.lbl_active_slot.setEnabled(False)
             self.btn_flash_firmware.setEnabled(False)
         self._update_firmware_summary()
+
+    def _show_quick_reboot_menu(self):
+        if not self.engine.is_connected or (self.worker is not None and self.worker.isRunning()):
+            return
+        menu = QMenu(self)
+        act_system = menu.addAction("Reboot to System")
+        act_fastboot = menu.addAction("Reboot to Fastboot")
+        chosen = menu.exec(self.btn_quick_reboot.mapToGlobal(QPoint(0, self.btn_quick_reboot.height() + 4)))
+        if chosen == act_system:
+            self._start_reboot("system", "System")
+        elif chosen == act_fastboot:
+            self._start_reboot("fastboot", "Fastboot")
+
+    def _poll_device_link(self):
+        if not self.engine.is_connected or not self._auto_reconnect_enabled:
+            self._link_timer.stop()
+            return
+        if self.worker is not None and self.worker.isRunning():
+            return
+        if self._link_probe is not None and self._link_probe.isRunning():
+            return
+        self._link_probe = LinkProbeThread(self.engine)
+        self._link_probe.result_signal.connect(self._on_link_probe_result)
+        self._link_probe.start()
+
+    @Slot(bool)
+    def _on_link_probe_result(self, alive: bool):
+        if alive or not self.engine.is_connected or not self._auto_reconnect_enabled:
+            return
+        if self.worker is not None and self.worker.isRunning():
+            return
+        self._on_link_lost()
+
+    def _on_link_lost(self):
+        self._link_timer.stop()
+        self.engine.log_callback = lambda level, msg: self._on_log(level, msg)
+        self.engine.handle_connection_lost()
+        self._reset_device_info_ui()
+        self._start_worker(
+            "reconnect",
+            "Lost connection to device! Waiting to reconnect in PreLoader mode...",
+            badge_text="RECONNECTING...",
+            abort_label="Cancel reconnect",
+        )
+
+    def _is_worker_busy(self) -> bool:
+        return self.worker is not None and self.worker.isRunning()
+
+    def _start_worker(
+        self,
+        task_type: str,
+        status_text: str,
+        badge_text: Optional[str] = None,
+        initial_progress: int = 0,
+        abort_label: str = "Disconnect phone",
+        **kwargs,
+    ) -> bool:
+        if self._is_worker_busy():
+            QMessageBox.warning(
+                self,
+                "Operation in progress",
+                "Wait for the current operation to finish, then try again.",
+            )
+            return False
+
+        self._link_timer.stop()
+        self.btn_connect.setEnabled(False)
+        self.btn_abort.setText(abort_label)
+        self.btn_abort.setEnabled(True)
+        self.btn_quick_reboot.setEnabled(False)
+        self.reboot_actions.setEnabled(False)
+        self.btn_flash_firmware.setEnabled(False)
+        self._set_custom_loader_controls_enabled(False)
+        if badge_text:
+            self.status_badge.set_busy(badge_text)
+        self.status_label.setText(status_text)
+        self.progress_bar.setValue(initial_progress)
+
+        self.worker = WorkerThread(task_type, self.engine, **kwargs)
+        self.worker.log_signal.connect(self._on_log)
+        self.worker.progress_signal.connect(self._on_progress)
+        self.worker.finished_signal.connect(self._on_worker_finished)
+        self.worker.start()
+        return True
+
+    def _apply_connected_device_info(self, info: DeviceInfo, status_prefix: str = "Device Connected"):
+        self._update_connection_ui(True, info.cpu, worker_busy=False)
+        logical_cnt = sum(1 for p in info.partitions if p.is_logical)
+        gpt_cnt = len(info.partitions) - logical_cnt
+        if logical_cnt:
+            part_summary = f"{gpt_cnt} GPT + {logical_cnt} Dynamic Partitions Loaded"
+        else:
+            part_summary = f"{len(info.partitions)} GPT Partitions Loaded"
+        self.status_label.setText(f"{status_prefix} • {part_summary}")
+
+        self.row_cpu.set_value(info.cpu)
+        self.row_hwcode.set_value(f"{info.hw_code} / {info.hw_sub_code}")
+        self.row_hwver.set_value(f"{info.hw_ver} / {info.sw_ver}")
+        self.row_sec.set_value(f"SBC: {info.sbc_enabled} | SLA: {info.sla_enabled} | DAA: {info.daa_enabled}")
+        soc_id = (info.soc_id or "").strip()
+        if len(soc_id) > 24:
+            self.row_sla.set_value(f"{soc_id[:12]}...{soc_id[-12:]}")
+            self.row_sla.val_lbl.setToolTip(soc_id)
+        else:
+            self.row_sla.set_value(soc_id or "-")
+            self.row_sla.val_lbl.setToolTip("")
+        self.row_protocol.set_value(info.connection_mode)
+
+        self.row_st_type.set_value(info.storage.storage_type)
+        self.row_st_vendor.set_value(info.storage.vendor_name)
+        self.row_st_id.set_value(info.storage.ufs_id)
+        self.row_st_block.set_value(f"{info.storage.block_size} bytes (0x{info.storage.block_size:x})")
+        self.row_st_cap.set_value(info.storage.userarea_size)
+        self.row_st_boot.set_value(info.storage.lk_boot)
+
+        self.part_table.load_partitions(info.partitions)
+        if self.scatter_info:
+            scatter_map = {sp.name.lower(): sp.file_path for sp in self.scatter_info.downloadable_partitions}
+            self.part_table.apply_scatter_mapping(scatter_map)
 
     def _reset_device_info_ui(self):
         self.row_cpu.set_value("-")
@@ -1087,42 +1237,32 @@ class MainWindow(QMainWindow):
         if not self.engine.is_connected:
             self._show_phone_not_connected()
             return
-        if self.worker is not None and self.worker.isRunning():
-            QMessageBox.warning(self, "Operation in progress", "Wait for the current operation to finish, then try again.")
-            return
-
-        self.btn_connect.setEnabled(False)
-        self.btn_abort.setEnabled(True)
-        self.reboot_actions.setEnabled(False)
-        self.btn_flash_firmware.setEnabled(False)
-        self.status_badge.set_busy("REBOOTING...")
-        self.status_label.setText(f"Rebooting phone to {label}...")
-        self.progress_bar.setValue(25)
-
-        self.worker = WorkerThread("reboot", self.engine, mode=mode, label=label)
-        self.worker.log_signal.connect(self._on_log)
-        self.worker.progress_signal.connect(self._on_progress)
-        self.worker.finished_signal.connect(self._on_worker_finished)
-        self.worker.start()
+        self._auto_reconnect_enabled = False
+        self._start_worker(
+            "reboot",
+            f"Rebooting phone to {label}...",
+            badge_text="REBOOTING...",
+            initial_progress=25,
+            mode=mode,
+            label=label,
+        )
 
     def _start_connection(self):
-        self.btn_connect.setEnabled(False)
-        self.btn_abort.setEnabled(True)
-        self.reboot_actions.setEnabled(False)
-        self._set_custom_loader_controls_enabled(False)
-        self.status_badge.set_busy("CONNECTING...")
-        self.status_label.setText("Waiting for Preloader / BROM mode. Plug in the powered-off phone.")
-        self.progress_bar.setValue(0)
-
-        self.worker = WorkerThread("connect", self.engine)
-        self.worker.log_signal.connect(self._on_log)
-        self.worker.progress_signal.connect(self._on_progress)
-        self.worker.finished_signal.connect(self._on_worker_finished)
-        self.worker.start()
+        self._auto_reconnect_enabled = True
+        self._start_worker(
+            "connect",
+            "Waiting for Preloader / BROM mode. Plug in the powered-off phone.",
+            badge_text="CONNECTING...",
+            initial_progress=0,
+            abort_label="Cancel connect",
+        )
 
     def _abort_operation(self):
+        self._auto_reconnect_enabled = False
+        self._link_timer.stop()
         if self.worker and self.worker.isRunning():
-            self.status_label.setText("Aborting operation...")
+            was_reconnect = self.worker.task_type == "reconnect"
+            self.status_label.setText("Cancelling reconnect..." if was_reconnect else "Aborting operation...")
             self.btn_abort.setEnabled(False)
             self.engine.cancel()
             if not self.worker.wait(1000):
@@ -1131,9 +1271,9 @@ class MainWindow(QMainWindow):
             self._update_connection_ui(self.engine.is_connected, worker_busy=False)
             if not self.engine.is_connected:
                 self._reset_device_info_ui()
-            self.status_label.setText("Operation aborted by user.")
+            self.status_label.setText("Auto-reconnect cancelled." if was_reconnect else "Operation aborted by user.")
             self.progress_bar.setValue(0)
-            self._on_log("warning", "Operation cancelled cleanly.")
+            self._on_log("warning", "Auto-reconnect cancelled by user." if was_reconnect else "Operation cancelled cleanly.")
         elif self.engine.is_connected:
             self.engine.disconnect()
             self._update_connection_ui(False, worker_busy=False)
@@ -1495,18 +1635,12 @@ class MainWindow(QMainWindow):
             if reply != QMessageBox.Yes:
                 return
 
-        self.btn_connect.setEnabled(False)
-        self.btn_abort.setEnabled(True)
-        self.reboot_actions.setEnabled(False)
-        self.btn_flash_firmware.setEnabled(False)
-        self.status_label.setText(f"Flashing firmware ({len(flash_list)} partitions)...")
-        self.progress_bar.setValue(0)
-
-        self.worker = WorkerThread("flash_firmware", self.engine, partitions=flash_list)
-        self.worker.log_signal.connect(self._on_log)
-        self.worker.progress_signal.connect(self._on_progress)
-        self.worker.finished_signal.connect(self._on_worker_finished)
-        self.worker.start()
+        self._start_worker(
+            "flash_firmware",
+            f"Flashing firmware ({len(flash_list)} partitions)...",
+            badge_text="FLASHING...",
+            partitions=flash_list,
+        )
 
     def _handle_read_partitions(self, partitions: List[PartitionInfo]):
         if not self.engine.is_connected:
@@ -1521,17 +1655,13 @@ class MainWindow(QMainWindow):
         if not out_dir:
             return
 
-        self.status_label.setText(f"Reading {len(partitions)} partition(s)...")
-        self.progress_bar.setValue(0)
-        self.btn_connect.setEnabled(False)
-        self.btn_abort.setEnabled(True)
-        self.reboot_actions.setEnabled(False)
-
-        self.worker = WorkerThread("read_partitions", self.engine, partitions=partitions, out_dir=out_dir)
-        self.worker.log_signal.connect(self._on_log)
-        self.worker.progress_signal.connect(self._on_progress)
-        self.worker.finished_signal.connect(self._on_worker_finished)
-        self.worker.start()
+        self._start_worker(
+            "read_partitions",
+            f"Reading {len(partitions)} partition(s)...",
+            badge_text="READING...",
+            partitions=partitions,
+            out_dir=out_dir,
+        )
 
     def _handle_write_partition(self, payload):
         if not self.engine.is_connected:
@@ -1601,18 +1731,13 @@ class MainWindow(QMainWindow):
             if reply != QMessageBox.Yes:
                 return
 
-        names_str = ", ".join([t["part_name"] for t in tasks])
-        self.status_label.setText(f"Flashing [{names_str}]...")
-        self.progress_bar.setValue(0)
-        self.btn_connect.setEnabled(False)
-        self.btn_abort.setEnabled(True)
-        self.reboot_actions.setEnabled(False)
-
-        self.worker = WorkerThread("write_partition", self.engine, tasks=tasks)
-        self.worker.log_signal.connect(self._on_log)
-        self.worker.progress_signal.connect(self._on_progress)
-        self.worker.finished_signal.connect(self._on_worker_finished)
-        self.worker.start()
+        names_str = ", ".join(t["part_name"] for t in tasks)
+        self._start_worker(
+            "write_partition",
+            f"Flashing [{names_str}]...",
+            badge_text="FLASHING...",
+            tasks=tasks,
+        )
 
     def _handle_erase_partition(self, partitions):
         if not self.engine.is_connected:
@@ -1667,17 +1792,12 @@ class MainWindow(QMainWindow):
             if reply != QMessageBox.Yes:
                 return
 
-        self.status_label.setText(f"Erasing [{names_str}]...")
-        self.progress_bar.setValue(0)
-        self.btn_connect.setEnabled(False)
-        self.btn_abort.setEnabled(True)
-        self.reboot_actions.setEnabled(False)
-
-        self.worker = WorkerThread("erase_partition", self.engine, part_names=part_names)
-        self.worker.log_signal.connect(self._on_log)
-        self.worker.progress_signal.connect(self._on_progress)
-        self.worker.finished_signal.connect(self._on_worker_finished)
-        self.worker.start()
+        self._start_worker(
+            "erase_partition",
+            f"Erasing [{names_str}]...",
+            badge_text="ERASING...",
+            part_names=part_names,
+        )
 
     def _quick_format_userdata(self):
         if not self.engine.is_connected:
@@ -1701,17 +1821,11 @@ class MainWindow(QMainWindow):
         if reply2 != QMessageBox.Yes:
             return
 
-        self.status_label.setText("Formatting userdata, metadata & cache (Factory Reset)...")
-        self.progress_bar.setValue(0)
-        self.btn_connect.setEnabled(False)
-        self.btn_abort.setEnabled(True)
-        self.reboot_actions.setEnabled(False)
-
-        self.worker = WorkerThread("format_userdata", self.engine)
-        self.worker.log_signal.connect(self._on_log)
-        self.worker.progress_signal.connect(self._on_progress)
-        self.worker.finished_signal.connect(self._on_worker_finished)
-        self.worker.start()
+        self._start_worker(
+            "format_userdata",
+            "Formatting userdata, metadata & cache (Factory Reset)...",
+            badge_text="FORMATTING...",
+        )
 
     def _quick_unlock_bl(self):
         if not self.engine.is_connected:
@@ -1726,17 +1840,11 @@ class MainWindow(QMainWindow):
         if reply != QMessageBox.Ok:
             return
 
-        self.status_label.setText("Unlocking bootloader (Instant)...")
-        self.progress_bar.setValue(0)
-        self.btn_connect.setEnabled(False)
-        self.btn_abort.setEnabled(True)
-        self.reboot_actions.setEnabled(False)
-
-        self.worker = WorkerThread("unlock_bl", self.engine)
-        self.worker.log_signal.connect(self._on_log)
-        self.worker.progress_signal.connect(self._on_progress)
-        self.worker.finished_signal.connect(self._on_worker_finished)
-        self.worker.start()
+        self._start_worker(
+            "unlock_bl",
+            "Unlocking bootloader (Instant)...",
+            badge_text="UNLOCKING...",
+        )
 
     def _quick_lock_bl(self):
         if not self.engine.is_connected:
@@ -1751,23 +1859,17 @@ class MainWindow(QMainWindow):
         if reply != QMessageBox.Ok:
             return
 
-        self.status_label.setText("Spoofing Lock State...")
-        self.progress_bar.setValue(0)
-        self.btn_connect.setEnabled(False)
-        self.btn_abort.setEnabled(True)
-        self.reboot_actions.setEnabled(False)
-
-        self.worker = WorkerThread("lock_bl", self.engine)
-        self.worker.log_signal.connect(self._on_log)
-        self.worker.progress_signal.connect(self._on_progress)
-        self.worker.finished_signal.connect(self._on_worker_finished)
-        self.worker.start()
+        self._start_worker(
+            "lock_bl",
+            "Spoofing Lock State...",
+            badge_text="SPOOFING LOCK...",
+        )
 
     def _quick_erase_frp(self):
         if not self.engine.is_connected:
             self._show_phone_not_connected()
             return
-        if self.worker is not None and self.worker.isRunning():
+        if self._is_worker_busy():
             QMessageBox.warning(
                 self, "Operation in progress",
                 "Wait for the current operation to finish, then try again."
@@ -1784,26 +1886,17 @@ class MainWindow(QMainWindow):
         if reply != QMessageBox.Yes:
             return
 
-        self.btn_connect.setEnabled(False)
-        self.btn_abort.setEnabled(True)
-        self.reboot_actions.setEnabled(False)
-        self.btn_flash_firmware.setEnabled(False)
-        self._set_custom_loader_controls_enabled(False)
-        self.status_badge.set_busy("ERASING FRP...")
-        self.status_label.setText("Erasing FRP partition...")
-        self.progress_bar.setValue(0)
-
-        self.worker = WorkerThread("erase_frp", self.engine)
-        self.worker.log_signal.connect(self._on_log)
-        self.worker.progress_signal.connect(self._on_progress)
-        self.worker.finished_signal.connect(self._on_worker_finished)
-        self.worker.start()
+        self._start_worker(
+            "erase_frp",
+            "Erasing FRP partition...",
+            badge_text="ERASING FRP...",
+        )
 
     def _quick_change_slot(self):
         if not self.engine.is_connected:
             self._show_phone_not_connected()
             return
-        if self.worker is not None and self.worker.isRunning():
+        if self._is_worker_busy():
             QMessageBox.warning(
                 self, "Operation in progress",
                 "Wait for the current operation to finish, then try again."
@@ -1824,19 +1917,12 @@ class MainWindow(QMainWindow):
         if reply != QMessageBox.Yes:
             return
 
-        self.btn_connect.setEnabled(False)
-        self.btn_abort.setEnabled(True)
-        self.reboot_actions.setEnabled(False)
-        self.btn_flash_firmware.setEnabled(False)
-        self.status_badge.set_busy("SWITCHING SLOT...")
-        self.status_label.setText(f"Changing active boot slot (_{current_slot} -> _{target_slot})...")
-        self.progress_bar.setValue(0)
-
-        self.worker = WorkerThread("change_slot", self.engine, target_slot=target_slot)
-        self.worker.log_signal.connect(self._on_log)
-        self.worker.progress_signal.connect(self._on_progress)
-        self.worker.finished_signal.connect(self._on_worker_finished)
-        self.worker.start()
+        self._start_worker(
+            "change_slot",
+            f"Changing active boot slot (_{current_slot} -> _{target_slot})...",
+            badge_text="SWITCHING SLOT...",
+            target_slot=target_slot,
+        )
 
     def _quick_backup_efs(self):
         if not self.engine.is_connected:
@@ -1908,42 +1994,21 @@ class MainWindow(QMainWindow):
         self._update_connection_ui(self.engine.is_connected, worker_busy=False)
         self.progress_bar.setValue(100 if success else 0)
 
-        if task_type == "connect":
+        if task_type in ("connect", "reconnect"):
             if success:
                 info: DeviceInfo = data
-                self._update_connection_ui(True, info.cpu, worker_busy=False)
-                self.status_label.setText(f"Device Connected • {len(info.partitions)} GPT Partitions Loaded")
-
-                self.row_cpu.set_value(info.cpu)
-                self.row_hwcode.set_value(f"{info.hw_code} / {info.hw_sub_code}")
-                self.row_hwver.set_value(f"{info.hw_ver} / {info.sw_ver}")
-                self.row_sec.set_value(f"SBC: {info.sbc_enabled} | SLA: {info.sla_enabled} | DAA: {info.daa_enabled}")
-                soc_id = (info.soc_id or "").strip()
-                if len(soc_id) > 24:
-                    self.row_sla.set_value(f"{soc_id[:12]}...{soc_id[-12:]}")
-                    self.row_sla.val_lbl.setToolTip(soc_id)
-                else:
-                    self.row_sla.set_value(soc_id or "-")
-                    self.row_sla.val_lbl.setToolTip("")
-                self.row_protocol.set_value(info.connection_mode)
-
-                self.row_st_type.set_value(info.storage.storage_type)
-                self.row_st_vendor.set_value(info.storage.vendor_name)
-                self.row_st_id.set_value(info.storage.ufs_id)
-                self.row_st_block.set_value(f"{info.storage.block_size} bytes (0x{info.storage.block_size:x})")
-                self.row_st_cap.set_value(info.storage.userarea_size)
-                self.row_st_boot.set_value(info.storage.lk_boot)
-
-                self.part_table.load_partitions(info.partitions)
-
-                if self.scatter_info:
-                    scatter_map = {sp.name.lower(): sp.file_path for sp in self.scatter_info.downloadable_partitions}
-                    self.part_table.apply_scatter_mapping(scatter_map)
-
+                prefix = "Device Reconnected" if task_type == "reconnect" else "Device Connected"
+                self._apply_connected_device_info(info, status_prefix=prefix)
+                if self._auto_reconnect_enabled:
+                    self._link_timer.start()
             else:
+                self._auto_reconnect_enabled = False
                 self._update_connection_ui(False, worker_busy=False)
-                self.status_badge.set_error()
-                self.status_label.setText("Connection failed. Check USB and try again.")
+                if task_type == "connect":
+                    self.status_badge.set_error()
+                    self.status_label.setText("Connection failed. Check USB and try again.")
+                else:
+                    self.status_label.setText("Auto-reconnect stopped.")
 
         elif task_type == "reboot":
             if not self.engine.is_connected:
@@ -2023,6 +2088,7 @@ class MainWindow(QMainWindow):
 
         elif task_type == "write_partition":
             if success:
+                self.part_table.load_partitions(self.engine.device_info.partitions)
                 self.status_label.setText(f"Successfully flashed [{data}]!")
                 QMessageBox.information(self, "Flash Success", f"Partition(s) [{data}] flashed successfully!")
             else:
@@ -2045,6 +2111,13 @@ class MainWindow(QMainWindow):
                 self.status_label.setText("Reading partitions failed or aborted.")
                 QMessageBox.critical(self, "Partition read did not complete", "Check the Console tab for details.")
 
+        if task_type not in ("connect", "reconnect", "reboot"):
+            if self.engine.is_connected and self._auto_reconnect_enabled:
+                if not success and not self.engine.is_link_present():
+                    self._on_link_lost()
+                else:
+                    self._link_timer.start()
+
         if self._pending_update_paths:
             staging_path, target_path = self._pending_update_paths
             self._pending_update_paths = None
@@ -2061,8 +2134,7 @@ class MainWindow(QMainWindow):
 
     def _copy_logs(self):
         text = self.log_terminal.toPlainText()
-        from PySide6.QtGui import QGuiApplication
-        QGuiApplication.clipboard().setText(text)
+        QApplication.clipboard().setText(text)
         self.status_label.setText("Logs copied to clipboard!")
 
     def _save_logs_to_file(self):
@@ -2188,20 +2260,34 @@ class MainWindow(QMainWindow):
             self.status_label.setText("Update download cancelled.")
 
     def _quit_for_update(self):
+        self._auto_reconnect_enabled = False
+        self._link_timer.stop()
         try:
             self.engine.disconnect(mark_cancelled=True)
         except Exception:
             pass
         if self.worker is not None and self.worker.isRunning():
             self.worker.wait(1000)
+        if self._link_probe is not None and self._link_probe.isRunning():
+            self._link_probe.wait(500)
         self.close()
         QApplication.quit()
 
     def closeEvent(self, event):
         if self.worker is not None and self.worker.isRunning():
-            self.status_label.setText("A device operation is still running. Wait for it to finish before closing.")
-            event.ignore()
-            return
+            if self.worker.task_type in ("connect", "reconnect"):
+                self._auto_reconnect_enabled = False
+                self._link_timer.stop()
+                self.engine.cancel()
+                self.worker.wait(1000)
+            else:
+                self.status_label.setText("A device operation is still running. Wait for it to finish before closing.")
+                event.ignore()
+                return
+        self._auto_reconnect_enabled = False
+        self._link_timer.stop()
+        if self._link_probe is not None and self._link_probe.isRunning():
+            self._link_probe.wait(500)
         if self.update_download_dialog is not None:
             try:
                 self.update_download_dialog.cancel_and_wait()
