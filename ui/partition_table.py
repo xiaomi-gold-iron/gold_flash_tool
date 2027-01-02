@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtGui import QColor
 from PySide6.QtCore import Qt, Signal, QSignalBlocker
-from typing import List, Dict
+from typing import List, Dict, Optional
 from core.device_info import PartitionInfo, format_size
 from ui.widgets import M3Card, SelectionHeader
 
@@ -179,15 +179,7 @@ class PartitionTableWidget(QWidget):
 
                 pname_low = part.name.lower()
                 img_path = self.loaded_images.get(pname_low)
-                if img_path and os.path.exists(img_path):
-                    img_item = QTableWidgetItem(os.path.basename(img_path))
-                    img_item.setToolTip(img_path)
-                    img_item.setForeground(QColor("#F2F2F2"))
-                else:
-                    img_item = QTableWidgetItem("-")
-                    img_item.setForeground(QColor("#8C8C8C"))
-                img_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-                self.table.setItem(row, 6, img_item)
+                self._set_image_cell(row, part.name, img_path if (img_path and os.path.exists(img_path)) else None)
 
                 btn_select = QPushButton("Browse…")
                 btn_select.setAccessibleName(f"Browse for an image for {part.name}")
@@ -232,6 +224,82 @@ class PartitionTableWidget(QWidget):
             if chk_item and (chk_item.flags() & Qt.ItemIsEnabled):
                 chk_item.setCheckState(Qt.Checked)
 
+    def _set_image_cell(self, row: int, part_name: str, filepath: Optional[str]):
+        if not (0 <= row < self.table.rowCount()):
+            return
+        if filepath and os.path.exists(filepath):
+            base_item = QTableWidgetItem("")
+            base_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            self.table.setItem(row, 6, base_item)
+
+            cell = QWidget()
+            cell.setStyleSheet("background: transparent; border: none;")
+            cell_layout = QHBoxLayout(cell)
+            cell_layout.setContentsMargins(6, 0, 4, 0)
+            cell_layout.setSpacing(6)
+
+            lbl = QLabel(os.path.basename(filepath))
+            lbl.setToolTip(filepath)
+            lbl.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
+            lbl.setStyleSheet("color: #F2F2F2; background: transparent; border: none;")
+            cell_layout.addWidget(lbl, stretch=1)
+
+            btn_clear = QPushButton("×")
+            btn_clear.setFixedSize(20, 20)
+            btn_clear.setCursor(Qt.PointingHandCursor)
+            btn_clear.setToolTip(f"Unload image from {part_name}")
+            btn_clear.setAccessibleName(f"Unload image for {part_name}")
+            btn_clear.setStyleSheet("""
+                QPushButton {
+                    background-color: transparent;
+                    color: #9A9A9A;
+                    border: 1px solid transparent;
+                    border-radius: 10px;
+                    padding: 0px;
+                    font-size: 13px;
+                    font-weight: 700;
+                }
+                QPushButton:hover, QPushButton:focus {
+                    background-color: #2B1C1C;
+                    border-color: #693636;
+                    color: #FF8F8F;
+                }
+                QPushButton:pressed {
+                    background-color: #3D2222;
+                    color: #FFFFFF;
+                }
+            """)
+            btn_clear.clicked.connect(lambda _, r=row, pname=part_name: self.clear_partition_image(pname, row=r))
+            cell_layout.addWidget(btn_clear)
+
+            self.table.setCellWidget(row, 6, cell)
+        else:
+            self.table.removeCellWidget(row, 6)
+            img_item = QTableWidgetItem("None")
+            img_item.setTextAlignment(Qt.AlignCenter)
+            img_item.setForeground(QColor("#8C8C8C"))
+            img_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            self.table.setItem(row, 6, img_item)
+
+    def clear_partition_image(self, part_name: str, row: int = -1):
+        pname_low = part_name.lower()
+        self.loaded_images.pop(pname_low, None)
+
+        if row < 0:
+            for r in range(self.table.rowCount()):
+                item = self.table.item(r, 2)
+                if item and item.text().lower() == pname_low:
+                    row = r
+                    break
+
+        if 0 <= row < self.table.rowCount():
+            with QSignalBlocker(self.table):
+                self._set_image_cell(row, part_name, None)
+                chk_item = self.table.item(row, 0)
+                if chk_item and (chk_item.flags() & Qt.ItemIsEnabled):
+                    chk_item.setCheckState(Qt.Unchecked)
+            self._update_summary()
+
     def set_partition_image(self, part_name: str, filepath: str, row: int = -1):
         if not filepath:
             return
@@ -246,11 +314,9 @@ class PartitionTableWidget(QWidget):
                     break
 
         if 0 <= row < self.table.rowCount():
-            img_item = QTableWidgetItem(os.path.basename(filepath))
-            img_item.setToolTip(filepath)
-            img_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-            img_item.setForeground(QColor("#F2F2F2"))
-            self.table.setItem(row, 6, img_item)
+            self._set_image_cell(row, part_name, filepath)
+            if not self.table.signalsBlocked():
+                self._update_summary()
 
     def apply_scatter_mapping(self, scatter_dict: Dict[str, str]):
         with QSignalBlocker(self.table):
@@ -419,22 +485,23 @@ class PartitionTableWidget(QWidget):
         self.erase_requested.emit(sel)
 
     def _show_context_menu(self, pos):
-        item = self.table.itemAt(pos)
-        if not item:
-            return
-        row = item.row()
-        if row >= len(self.partitions):
+        row = self.table.rowAt(pos.y())
+        if row < 0 or row >= len(self.partitions):
             return
         part = self.partitions[row]
+        has_img = part.name.lower() in self.loaded_images
 
         menu = QMenu(self)
         read_act = menu.addAction(f"📥 Read '{part.name}'")
         write_act = menu.addAction(f"📤 Flash image to '{part.name}'...")
+        clear_act = menu.addAction(f"✕ Unload image from '{part.name}'") if has_img else None
         erase_act = menu.addAction(f"🗑️ Erase '{part.name}'")
 
         action = menu.exec(self.table.viewport().mapToGlobal(pos))
         if action == read_act:
             self.read_requested.emit([part])
+        elif clear_act is not None and action == clear_act:
+            self.clear_partition_image(part.name, row=row)
         elif action == write_act:
             p_low = part.name.lower()
             filepath = self.loaded_images.get(p_low)

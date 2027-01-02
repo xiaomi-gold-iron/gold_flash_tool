@@ -405,6 +405,13 @@ class GoldEngine:
                     except Exception:
                         storage_info.ufs_id = cid_bytes.hex()
                     storage_info.vendor_name = f"{storage_info.vendor_id} ({storage_info.ufs_id or 'Micron / UFS'})"
+                if getattr(ufs_obj, "fwver", None):
+                    fw_raw = ufs_obj.fwver
+                    try:
+                        fw_txt = fw_raw.decode("ascii", errors="ignore").strip().replace("\x00", "")
+                        storage_info.fw_ver = fw_txt if fw_txt.isprintable() and fw_txt else fw_raw.hex()
+                    except Exception:
+                        storage_info.fw_ver = fw_raw.hex() if isinstance(fw_raw, (bytes, bytearray)) else str(fw_raw)
                 if getattr(ufs_obj, "lu0_size", 0) > 0:
                     cap_gb = ufs_obj.lu0_size / (1024 ** 3)
                     storage_info.userarea_size = f"{cap_gb:.2f} GB"
@@ -563,14 +570,12 @@ class GoldEngine:
                 return False
 
             is_brom = bool(getattr(self.mtk.config, "is_brom", False))
-            if attached_live_da:
-                self.device_info.connection_mode = "PreLoader USB / XFlash DA (Resumed)"
-            elif is_brom:
-                self.log("success", "MediaTek BROM USB Port Detected!")
-                self.device_info.connection_mode = "BROM USB / XFlash DA"
-            else:
-                self.log("success", "MediaTek PreLoader USB VCOM Port Detected!")
-                self.device_info.connection_mode = "PreLoader USB / XFlash DA"
+            self.device_info.connection_mode = "PreLoader USB / BROM"
+            if not attached_live_da:
+                if is_brom:
+                    self.log("success", "MediaTek BROM USB Port Detected!")
+                else:
+                    self.log("success", "MediaTek PreLoader USB VCOM Port Detected!")
 
             link = (
                 getattr(self.mtk.port.cdc, "portname", None)
@@ -660,7 +665,7 @@ class GoldEngine:
             if self.progress_callback:
                 self.progress_callback(
                     100, 100,
-                    f"Device Connected • {len(partitions)} Partitions Loaded (Active slot: {active_slot})",
+                    "Device Reconnected" if is_reconnect else "Device Connected",
                 )
 
             self.is_connected = True

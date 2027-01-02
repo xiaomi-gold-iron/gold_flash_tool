@@ -670,7 +670,7 @@ class MainWindow(QMainWindow):
         self.row_st_id = InfoRow("UFS ID", "-", compact=True)
         self.row_st_block = InfoRow("Block Size", "-", compact=True)
         self.row_st_cap = InfoRow("User Area Capacity", "-", compact=True)
-        self.row_st_boot = InfoRow("Boot Partitions", "-", compact=True)
+        self.row_st_slot = InfoRow("Active Boot Slot", "-", compact=True)
 
         for row in (
             self.row_st_type,
@@ -678,7 +678,7 @@ class MainWindow(QMainWindow):
             self.row_st_id,
             self.row_st_block,
             self.row_st_cap,
-            self.row_st_boot,
+            self.row_st_slot,
         ):
             self.storage_card.layout.addWidget(row, stretch=1)
         details.addWidget(self.storage_card, stretch=1)
@@ -1207,13 +1207,7 @@ class MainWindow(QMainWindow):
 
     def _apply_connected_device_info(self, info: DeviceInfo, status_prefix: str = "Device Connected"):
         self._update_connection_ui(True, info.cpu, worker_busy=False)
-        logical_cnt = sum(1 for p in info.partitions if p.is_logical)
-        gpt_cnt = len(info.partitions) - logical_cnt
-        if logical_cnt:
-            part_summary = f"{gpt_cnt} GPT + {logical_cnt} Dynamic Partitions Loaded"
-        else:
-            part_summary = f"{len(info.partitions)} GPT Partitions Loaded"
-        self.status_label.setText(f"{status_prefix} • {part_summary}")
+        self.status_label.setText(status_prefix)
 
         self.row_cpu.set_value(info.cpu)
         self.row_hwcode.set_value(f"{info.hw_code} / {info.hw_sub_code}")
@@ -1233,7 +1227,8 @@ class MainWindow(QMainWindow):
         self.row_st_id.set_value(info.storage.ufs_id)
         self.row_st_block.set_value(f"{info.storage.block_size} bytes (0x{info.storage.block_size:x})")
         self.row_st_cap.set_value(info.storage.userarea_size)
-        self.row_st_boot.set_value(info.storage.lk_boot)
+        active_slot = (info.active_slot or "a").lower()
+        self.row_st_slot.set_value(f"Slot {active_slot.upper()} (_{active_slot})")
 
         self.part_table.load_partitions(info.partitions)
         if self.scatter_info:
@@ -1253,7 +1248,7 @@ class MainWindow(QMainWindow):
         self.row_st_id.set_value("-")
         self.row_st_block.set_value("-")
         self.row_st_cap.set_value("-")
-        self.row_st_boot.set_value("-")
+        self.row_st_slot.set_value("-")
 
     def _show_phone_not_connected(self):
         QMessageBox.warning(
@@ -2105,6 +2100,8 @@ class MainWindow(QMainWindow):
 
         elif task_type == "change_slot":
             if success and data:
+                slot = str(data).lower()
+                self.row_st_slot.set_value(f"Slot {slot.upper()} (_{slot})")
                 self._reload_partition_table()
                 self.status_label.setText(f"Active boot slot changed to _{data}!")
                 QMessageBox.information(
