@@ -1,18 +1,13 @@
-name: Build and Release Gold Flash Tool
+name: Build and Release
 
 on:
-  push:
-    branches:
-      - main
-    paths-ignore:
-      - "**.md"
-      - "LICENSE"
   pull_request:
     branches:
       - main
     paths-ignore:
       - "**.md"
       - "LICENSE"
+
   workflow_dispatch:
     inputs:
       create_release:
