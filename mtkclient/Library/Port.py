@@ -364,7 +364,7 @@ class Port(metaclass=LogBase):
                                     probe = bytes(ep_in(maxinsize, timeout=150))
                                     if probe and b"\xfd" in probe:
                                         try:
-                                            ep_in(maxinsize, timeout=20)
+                                            ep_in(maxinsize, timeout=50)
                                         except Exception:
                                             pass
                                         self.info("Device detected :)")

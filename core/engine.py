@@ -1,6 +1,8 @@
+import json
 import logging
 import os
 import sys
+import tempfile
 import time
 import traceback
 import zlib
@@ -238,6 +240,94 @@ class GoldEngine:
         self._current_partition_name = ""
         self._current_partition_index = 0
         self._total_partitions = 0
+        self._last_soc_id = ""
+        self._last_security_config: Optional[Tuple[bool, bool, bool]] = None
+
+    @staticmethod
+    def _get_app_data_dir() -> str:
+        candidates = [
+            os.path.join(os.path.expanduser("~"), ".gold_flash_tool"),
+            os.path.join(tempfile.gettempdir(), "gold_flash_tool"),
+        ]
+        for path in candidates:
+            try:
+                os.makedirs(path, exist_ok=True)
+                probe = os.path.join(path, ".write_test")
+                with open(probe, "w", encoding="utf-8") as f:
+                    f.write("1")
+                os.remove(probe)
+                return path
+            except OSError:
+                continue
+        return tempfile.gettempdir()
+
+    def _device_cache_path(self) -> str:
+        return os.path.join(self._get_app_data_dir(), "device_cache.json")
+
+    def _save_device_meta(
+        self,
+        random_id_hex: str,
+        soc_id: str,
+        sbc: bool,
+        sla: bool,
+        daa: bool,
+    ):
+        if soc_id:
+            self._last_soc_id = soc_id
+        self._last_security_config = (sbc, sla, daa)
+        if not soc_id:
+            return
+        try:
+            cache_path = self._device_cache_path()
+            data = {}
+            if os.path.exists(cache_path):
+                with open(cache_path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        data = loaded
+            entry = {
+                "soc_id": soc_id,
+                "sbc": bool(sbc),
+                "sla": bool(sla),
+                "daa": bool(daa),
+            }
+            if random_id_hex:
+                data[random_id_hex] = entry
+            data["last"] = entry
+            with open(cache_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+        except Exception:
+            pass
+
+    def _load_device_meta(self, random_id_hex: str = "") -> Dict[str, object]:
+        try:
+            cache_path = self._device_cache_path()
+            if os.path.exists(cache_path):
+                with open(cache_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    if random_id_hex and isinstance(data.get(random_id_hex), dict):
+                        return data[random_id_hex]
+                    if isinstance(data.get("last"), dict) and not random_id_hex:
+                        return data["last"]
+        except Exception:
+            pass
+
+        for hw_dir in (self._get_app_data_dir(), os.getcwd(), os.path.expanduser("~")):
+            hw_file = os.path.join(hw_dir, "hwparam.json")
+            try:
+                if os.path.exists(hw_file):
+                    with open(hw_file, "r", encoding="utf-8") as f:
+                        hw = json.load(f)
+                    raw_soc = str(hw.get("socid") or "").strip().upper()
+                    if len(raw_soc) >= 32:
+                        return {"soc_id": raw_soc}
+            except Exception:
+                continue
+
+        if self._last_soc_id:
+            return {"soc_id": self._last_soc_id}
+        return {}
 
     def set_custom_da(self, path: Optional[str]):
         cleaned = (path or "").strip()
@@ -466,6 +556,7 @@ class GoldEngine:
             from mtkclient.Library.Partitions.gpt import GptSettings
 
             config = MtkConfig(loglevel=logging.INFO, gui=None, guiprogress=None)
+            config.hwparam_path = self._get_app_data_dir()
             config.gpt_settings = GptSettings(0, 0, 0)
             config.guiprogress = _ProgressProxy(self)
             config.loader = da_path
@@ -535,6 +626,14 @@ class GoldEngine:
                                     self.is_connected = False
                                     self.device_info.connected = False
                                     return False
+                                if not getattr(self.mtk.config, "socid", None):
+                                    try:
+                                        self._drain_open_port()
+                                        retry_soc = self.mtk.preloader.get_socid()
+                                        if retry_soc and len(retry_soc) >= 16:
+                                            self.mtk.config.set_socid(retry_soc)
+                                    except Exception:
+                                        pass
                                 connected_device = True
                                 if self.progress_callback:
                                     self.progress_callback(30, 100, "Handshake accepted! Reading SoC info...")
@@ -633,7 +732,38 @@ class GoldEngine:
                     self.progress_callback(85, 100, "DA Stage 1 & Stage 2 uploaded successfully!")
                 self.log("success", "DA Stage 1 & Stage 2 uploaded successfully!")
                 self.log("success", "SLA Security Policy bypass accepted by hardware.")
+
+                dax = getattr(self.mtk.daloader.da, "daxflash", self.mtk.daloader.da)
+                rid = getattr(dax, "randomid", None) if dax else None
+                rid_hex = rid.hex() if isinstance(rid, (bytes, bytearray)) and rid else ""
+                self._save_device_meta(
+                    rid_hex,
+                    self.device_info.soc_id,
+                    self.device_info.sbc_enabled,
+                    self.device_info.sla_enabled,
+                    self.device_info.daa_enabled,
+                )
             else:
+                dax = getattr(self.mtk.daloader.da, "daxflash", self.mtk.daloader.da)
+                rid = getattr(dax, "randomid", None) if dax else None
+                rid_hex = rid.hex() if isinstance(rid, (bytes, bytearray)) and rid else ""
+                cached = self._load_device_meta(rid_hex)
+                if not cached and self._last_soc_id:
+                    cached = {"soc_id": self._last_soc_id}
+                cached_soc = str(cached.get("soc_id") or "").strip().upper()
+                if cached_soc:
+                    self.device_info.soc_id = cached_soc
+                    self.log("success", f"SOC_ID detected: {self.device_info.soc_id}")
+                if self._last_security_config is not None:
+                    (
+                        self.device_info.sbc_enabled,
+                        self.device_info.sla_enabled,
+                        self.device_info.daa_enabled,
+                    ) = self._last_security_config
+                elif cached and all(k in cached for k in ("sbc", "sla", "daa")):
+                    self.device_info.sbc_enabled = bool(cached["sbc"])
+                    self.device_info.sla_enabled = bool(cached["sla"])
+                    self.device_info.daa_enabled = bool(cached["daa"])
                 if self.progress_callback:
                     self.progress_callback(85, 100, "Resumed active Stage 2 Download-Agent session!")
                 self.log("success", "Resumed active DA Stage 2 session!")

@@ -43,6 +43,10 @@ class HwParam:
 
     def write_json(self):
         if self.paramsetting is not None:
-            if not os.path.exists(self.config.hwparam_path):
-                os.mkdir(self.config.hwparam_path)
-            open(os.path.join(self.config.hwparam_path, self.paramfile), "w").write(json.dumps(self.paramsetting))
+            try:
+                if self.config.hwparam_path and not os.path.exists(self.config.hwparam_path):
+                    os.makedirs(self.config.hwparam_path, exist_ok=True)
+                with open(os.path.join(self.config.hwparam_path, self.paramfile), "w", encoding="utf-8") as f:
+                    f.write(json.dumps(self.paramsetting))
+            except OSError:
+                pass
