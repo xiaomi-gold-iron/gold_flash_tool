@@ -45,6 +45,7 @@ hiddenimports = (
         'core.device_info',
         'core.gold_resolver',
         'core.logo_signer',
+        'core.lp_metadata',
         'core.scatter_parser',
         'core.engine',
         'core.paths',
@@ -55,6 +56,7 @@ hiddenimports = (
         'ui.material3_theme',
         'ui.partition_table',
         'ui.widgets',
+        'ui.credits',
         'ui.update_dialogs',
     ]
     + collect_submodules('Crypto')

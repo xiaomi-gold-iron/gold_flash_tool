@@ -148,13 +148,20 @@ class PartitionTableWidget(QWidget):
                 name_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                 self.table.setItem(row, 2, name_item)
 
-                offset_hex = f"0x{part.offset_bytes:012x}"
-                off_item = QTableWidgetItem(offset_hex)
-                off_item.setToolTip(offset_hex)
+                if part.is_logical and part.size_bytes == 0:
+                    off_item = QTableWidgetItem("Unallocated (super)")
+                    off_item.setToolTip("Allocated inside super automatically when flashed")
+                    off_item.setForeground(QColor("#8C8C8C"))
+                else:
+                    offset_hex = f"0x{part.offset_bytes:012x}"
+                    off_item = QTableWidgetItem(offset_hex)
+                    off_item.setToolTip(offset_hex)
                 off_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                 self.table.setItem(row, 3, off_item)
 
                 size_item = QTableWidgetItem(part.human_size)
+                if part.is_logical and part.size_bytes == 0:
+                    size_item.setForeground(QColor("#8C8C8C"))
                 size_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                 self.table.setItem(row, 4, size_item)
 
@@ -165,6 +172,8 @@ class PartitionTableWidget(QWidget):
                     guid_str = "UFS_BOOT2_LUN2"
                 guid_item = QTableWidgetItem(guid_str)
                 guid_item.setToolTip(guid_str)
+                if part.is_logical:
+                    guid_item.setForeground(QColor("#8EC5FF"))
                 guid_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                 self.table.setItem(row, 5, guid_item)
 

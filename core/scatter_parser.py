@@ -1,7 +1,9 @@
 import os
 import re
 from dataclasses import dataclass, field
-from typing import List, Dict, Optional
+from typing import List, Optional
+
+from core.device_info import format_size
 
 @dataclass
 class ScatterPartition:
@@ -18,15 +20,7 @@ class ScatterPartition:
     def human_size(self) -> str:
         if not self.file_exists:
             return "0 B"
-        size = self.file_size_bytes
-        if size < 1024:
-            return f"{size} B"
-        elif size < 1024 * 1024:
-            return f"{size / 1024:.2f} KB"
-        elif size < 1024 * 1024 * 1024:
-            return f"{size / (1024 * 1024):.2f} MB"
-        else:
-            return f"{size / (1024 * 1024 * 1024):.2f} GB"
+        return format_size(self.file_size_bytes)
 
 @dataclass
 class ScatterInfo:
@@ -94,13 +88,8 @@ def parse_scatter_file(filepath: str) -> Optional[ScatterInfo]:
 
         m_name = re.search(r"partition_name:\s*([A-Za-z0-9_\-\.]+)", b)
         if not m_name:
-            m_alt = re.search(r"^\s*([A-Za-z0-9_\-\.]+)", b)
-            if m_alt and m_alt.group(1).lower() not in ["general", "info", "config_version", "mtk_platform_cfg", "sys0", "sys1"]:
-                part_name = m_alt.group(1).strip()
-            else:
-                continue
-        else:
-            part_name = m_name.group(1).strip()
+            continue
+        part_name = m_name.group(1).strip()
 
         if len(part_name) < 2 or not any(c.isalnum() for c in part_name):
             continue

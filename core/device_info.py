@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import List, Tuple
 
 @dataclass
 class PartitionInfo:
@@ -12,6 +12,10 @@ class PartitionInfo:
     unique_guid: str = ""
     type_guid: str = ""
     is_active_slot: bool = False
+    is_logical: bool = False
+    logical_group: str = ""
+    logical_extents: List[Tuple[int, int, int]] = field(default_factory=list)
+    super_offset_bytes: int = 0
 
     @property
     def human_size(self) -> str:
